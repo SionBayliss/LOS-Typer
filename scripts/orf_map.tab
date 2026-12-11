@@ -1,0 +1,48 @@
+# LOStyper ORF identifier -> profile column map
+#
+# profiles301.tab scores allele variants of the same ORF in separate columns
+# (e.g. cgtA appears as 5, 502, 522 and 510). The reference FASTA encodes those
+# variants in the ORF id suffix instead (orf5a1b1, orf5a2b2, orf5IIb, orf5-10c).
+# Taking the leading integer of the id collapses them onto one column, which
+# makes 12 profile columns unreachable and misassigns classes A2, B1, B2 and C.
+#
+# This file makes the correspondence explicit. Any ORF id not listed here falls
+# back to the leading integer of the id, which is correct for the ~50 ORFs that
+# have no allele variants.
+#
+# Columns: orf_id <tab> profile_column
+#
+# -- orf3 variants: group 1 / F / J / S vs groups 3-4 + M vs group 2 --
+orf3a	3
+orf3d	301
+orf3e	302
+# -- orf4 variant: class C --
+orf4c	403
+# -- cgtA (orf5) variants --
+orf5a1b1	5
+orf5a2b2	502
+orf5IIb	522
+orf5-10c	510
+# -- cgtB (orf6) variants --
+orf6a1b1	6
+orf6a2b2	602
+orf6c	603
+# -- class C sialylation cassette --
+orf7c	703
+orf8c	803
+orf9c	903
+# -- orf38 variants: group 4 vs class N --
+orf38g	38
+orf38n	382
+
+# -- orf16-family gene in the orf11 slot (class R-type 3' end) --
+# orf70 (reference allele from Cj157_2024 / Cj397-2024) is scored in the orf16 column, so that
+# class R (A-class backbone with an orf16-family gene in place of orf11) is recognised whichever
+# orf16-family allele the genome carries. Added at the user's direction after CjRM13131 (R) fell to A1.
+orf70	16
+
+# -- orf68-family gene next to waaV (Dbird orf68; orf73 = allele found in CjRM10527) --
+# orf73 is scored in the orf68 column, as orf70 is scored in the orf16 column: the two alleles are 89.6% identical
+# to each other, so the better-matching one varies by genome (CjRM10531, a Dbird2 isolate, matches orf73 slightly
+# better than orf68) and must not change the class call.
+orf73	68

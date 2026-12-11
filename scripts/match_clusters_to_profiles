@@ -1,0 +1,1012 @@
+#!/usr/bin/env perl
+
+use strict;
+use warnings;
+
+use Getopt::Long qw(GetOptions);
+use Pod::Usage;
+use Cwd 'abs_path';
+use File::Basename;
+
+# match cluster information to known reference LOS profiles
+
+### TO DO. include capsular cluster as a ORF vriable or deweight the caspular cluster genes? currently might be an issue as their ebsence is still important for clustersin
+### How are idneitcal profile scores now handled. Used to provide all matching scores now only includes the top score so maybe problem 
+### Can we use a decision tree for this
+
+=head1 SYNOPSIS
+
+ match_clusters_to_profiles -i /path/to/cluster_file -p /path/to/reference_profiles -o /path/to/output_prefix
+
+ input/output:
+ -i|--input     input cluster file [required]
+ -o|--output    output prefix for result files [required]    
+ -p|--profiles  profiles reference file for clustering [required]
+ 
+ options:
+ -h|--help      usage information
+ 
+=cut
+
+# switch off buffering
+$|++;
+
+# command line options
+my $help = 0;
+my ($input, $output, $profiles) = ('', '', '');
+
+# novel class detection settings
+my $novel_on       = 0;
+my $novel_dist     = 0.30;
+my $novel_ratio    = 0.90;
+my $novel_min_orfs = 2;
+my $novel_out      = '';
+my $sample_name    = '';
+
+# map from reference ORF id to profile column (see orf_map.tab)
+my $orf_map_file   = '';
+my %orf_map;
+
+GetOptions(
+    'help|?'     => \$help,
+    'input|i=s'    => \$input,
+    'output|o=s'   => \$output,
+    'profiles|p=s' => \$profiles,
+
+    'novel'          => \$novel_on,
+    'novelDist=f'    => \$novel_dist,
+    'novelRatio=f'   => \$novel_ratio,
+    'novelMinOrfs=i' => \$novel_min_orfs,
+    'novelOut=s'     => \$novel_out,
+    'sample=s'       => \$sample_name,
+    'orfMap=s'       => \$orf_map_file,
+) or pod2usage(1);
+pod2usage(1) if $help;
+
+# check for mandatory input arguments
+pod2usage({ -message => q{input file (-i) is required}, -exitval => 1, -verbose => 1 }) if $input eq ''; 
+pod2usage({ -message => q{output prefix (-o) is required}, -exitval => 1, -verbose => 1 }) if $output eq '';
+pod2usage({ -message => q{profiles file (-p) is required}, -exitval => 1, -verbose => 1 }) if $profiles eq '';
+
+# expand input and output files/directories
+die " - ERROR: input file (-i) not found.\n" unless -f "$input";
+die " - ERROR: profiles file (-p) not found.\n" unless -f "$profiles";
+
+# strip trailing slash from output path if present
+$output =~ s/\/+$//;
+
+# exclude loci list
+my @excluded_orfs = qw(1 2 12 13 42 43 44 45); # orf41 NOT excluded - it distinguishes S from J
+
+# parse profile worksheet but exclude orfs in the excluded orfs list
+my $l_count = 0;
+my (@orf_ids, @orf_ids_all, @cluster_ids, @cluster_centroids);
+
+open my $PROF, '<', $profiles or die $!;
+
+while (<$PROF>) {
+    chomp;
+    next if $_ eq '';
+    my @line = split /\t/;
+
+    if ($l_count == 0) {
+        # header row – store only non-excluded ORF IDs
+        shift @line;  # remove profile name column
+        @orf_ids_all = @line;  # all orf columns before exclusion
+        @orf_ids = grep { my $orf = $_; not grep { $_ == $orf } @excluded_orfs } @line;
+    } else {
+        my $cluster_id = shift @line;  # profile/cluster name
+        push @cluster_ids, $cluster_id;
+
+        # filter ORF values using same orf numbers as header exclusion
+        my @filtered_values;
+        for (my $i = 0; $i < @line; $i++) {
+            my $raw_orf = $orf_ids_all[$i];
+            next if grep { $_ == $raw_orf } @excluded_orfs;
+            push @filtered_values, $line[$i];
+        }
+
+        push @cluster_centroids, \@filtered_values;
+    }
+    $l_count++;
+}
+
+close $PROF;
+
+my $profile_no = @cluster_centroids;
+print " - $profile_no profiles in profile file\n";
+
+# - load the ORF id -> profile column map - #
+# Without this map the leading integer of the ORF id is used, which collapses
+# allele variants (orf5a1b1 / orf5a2b2 / orf5IIb / orf5-10c all become 5) and
+# leaves 12 profile columns permanently unreachable.
+if ($orf_map_file eq ''){
+	my $dir = dirname(abs_path($0));
+	$orf_map_file = "$dir/orf_map.tab" if -f "$dir/orf_map.tab";
+}
+if ($orf_map_file ne '' && -f $orf_map_file){
+	open my $OM, '<', $orf_map_file or die $!;
+	while (<$OM>){
+		chomp; s/\r$//;
+		next if /^\s*#/ || /^\s*$/;
+		my ($oid, $col) = split(/\t/);
+		next unless defined $col;
+		$oid =~ s/^\s+|\s+$//g;
+		$col =~ s/^\s+|\s+$//g;
+		$orf_map{$oid} = $col;
+	}
+	close $OM;
+	print " - ", scalar(keys %orf_map), " ORF id to profile column mappings loaded\n";
+}else{
+	print " - WARNING: no orf_map.tab found. Falling back to the leading integer of\n";
+	print "   each ORF id, which cannot resolve allele variants (classes A2, B1, B2\n";
+	print "   and C will be misassigned). Supply one with --orfMap.\n";
+}
+
+# parse cluster file
+my %cluster_store;
+open my $ORFS, '<', $input or die $!;
+<$ORFS>; # skip header
+while (<$ORFS>) {
+    chomp;
+    my @cols = split /\t/;
+    my ($id, $contig, $bookend, $orfs) = @cols[0..3];
+
+    # clean up orf labels
+    my @orfs = split /;/, $orfs;
+    
+    my @orf_array = ();
+    for my $i (@orfs){
+    	my $orf_no = orf_to_column($i, \%orf_map);
+    	if ( defined $orf_no ) {
+    		push(@orf_array, $orf_no);
+    	}else{
+    		print "WARNING: $i doesn't contain an orf\n"; 
+    	}
+    }; 
+    my $orf_string = join(";", @orf_array);  
+
+    $cluster_store{$id} = {
+	contig  => $contig,
+	bookend => $bookend,
+	orfs    => $orf_string,
+	raw_orfs    => $orfs,
+    };
+}
+close $ORFS;
+
+my $cluster_count = keys %cluster_store;
+print " - matching $cluster_count clusters in input file to reference profiles\n";
+
+# prepare output files
+my $cluster_out   = "$output/cluster_profiles.txt";
+my $aggregate_out = "$output/aggregate_profile.txt";
+open my $OUT_CLUST, '>', $cluster_out or die $!;
+open my $OUT_AGG,   '>', $aggregate_out or die $!;
+
+# output header
+my $prof_header1 = "cluster_name\tcluster_orfs\tLOS_contig/contig_count\tposition_on_contig\t#LOS_clusters\tbookend_status\tcapsular_genes\tcapsular_location\tassigned_group\tassigned_profile\tassignment evidence\tdistance_ratio\t#ORFs_in_profile\t#ORFs_in_sample\t#ORFs_present_in_profile_in_sample\t#ORFs_present_in_profile_absent_in_sample\t#ORFs_in_sample_not_in_profile\tpresent_in_profile_absent_in_sample\tORFs_in_sample_not_in_profile	novel_class_flag";
+my $prof_header2 = join("\t", @cluster_ids);
+# columns appended after the per-profile distances:
+#   locus_basis              how the aggregate row was built: cluster | single_cluster | all_clusters |
+#                            bookended_complete_cluster | multiple_complete_clusters
+#   unplaced_orfs            LOS genes found on clusters that were NOT used for the call
+#   unplaced_closest_profile nearest profile of those unplaced genes (and its distance)
+#   unplaced_contigs         contigs carrying them;   locus_contig   the contig the call was made from
+my @tail_hdr = qw(locus_basis unplaced_orfs unplaced_closest_profile unplaced_contigs locus_contig);
+my $header = "$prof_header1\t$prof_header2\t" . join("\t", @tail_hdr) . "\n";
+print $OUT_CLUST $header;
+print $OUT_AGG   $header;
+
+
+
+# =============================================================================
+# Novel / Candidate LOS Class Detection
+# =============================================================================
+# Each rule is defined as a hash with:
+#   name        - short label for the candidate class
+#   requires    - arrayref of orf numbers ALL of which must be present
+#   forbids     - arrayref of orf numbers NONE of which may be present
+#   description - human-readable explanation
+#
+# To add a new candidate class, add a new entry to @novel_class_rules.
+# =============================================================================
+
+# One rule is active (C-like_orf303). The retired entries below are kept as a record of
+# patterns that were candidate classes until they became defined profile rows.
+my @novel_class_rules = (
+    # N-like_large_orf3 retired: this pattern is now the defined class 3-T (Richards et al. 2013; formerly provisionally named N2)
+    # (orf3 bifunctional + orf18 + orf382, lacking orf303/orf17).
+
+    # G-like_with_orf40 retired: the G-like locus with orf69 (302/35/36/69 + orf74, orf40 on the adjacent contig)
+    # is now the defined class 4-Gbird3 (CjRM9926). Rule was: requires 35,36,302,40; forbids 37,38.
+    # mosaic_A_G retired: this pattern is now the defined class 1-GA
+    # (G-type block orf302/35/36/69 next to waaC-waaM, A-type cassette orf7-10 next to waaV-waaF).
+
+    {
+        name        => "C-like_orf303",
+        requires    => [303, 510],
+        forbids     => [403],
+        description => "C-like class: has orf510 (class C sialyltransferase fusion) with orf303 (short glucosyltransferase) instead of expected orf403",
+    },
+);
+
+sub detect_novel_class {
+    my ($orf_list_ref) = @_;
+    my %orfs = map { $_ => 1 } @$orf_list_ref;
+
+    my @flags;
+    for my $rule (@novel_class_rules) {
+        # check all required orfs are present
+        my $required_ok = 1;
+        for my $r (@{ $rule->{requires} }) {
+            unless ($orfs{$r}) { $required_ok = 0; last; }
+        }
+        next unless $required_ok;
+
+        # check all forbidden orfs are absent
+        my $forbidden_ok = 1;
+        for my $f (@{ $rule->{forbids} }) {
+            if ($orfs{$f}) { $forbidden_ok = 0; last; }
+        }
+        next unless $forbidden_ok;
+
+        push @flags, "$rule->{name}: $rule->{description}";
+    }
+
+    return @flags ? join(" | ", @flags) : "NA";
+}
+
+# process each cluster individually
+my @all_orfs;
+
+# novel class candidates, keyed by ORF-content signature so that a pattern
+# recurring across many samples is proposed once rather than once per genome
+my %novel_candidates;
+
+my $stored_output_line = "";
+my @store_bookend_status = ();
+my @store_cluster_orfs = ();     # per-cluster ORF columns, in the same order as @store_bookend_status
+my @store_cluster_contig = ();
+my @store_capsular_status = ();
+my @store_capsular_location = ();
+my %stored_contigs;
+
+foreach my $cluster (sort keys %cluster_store) {
+
+    print " - processing cluster $cluster\n";
+
+    # set orfs list and split
+    my $orf_str = $cluster_store{$cluster}{'orfs'};
+    my @orfs = split (/;/, $orf_str);
+    
+    # set raw orfs and split
+    my $raw_orf_str = $cluster_store{$cluster}{'raw_orfs'};
+    my @raw_orfs = split (/;/, $raw_orf_str);
+    
+    # store all orfs for aggregate analysis
+    push @all_orfs, @orfs;
+    push @store_cluster_orfs, [@orfs];
+    push @store_cluster_contig, $cluster_store{$cluster}{'contig'};	
+    
+    # add check for bookend sequences
+    my $be_cluster_ref = check_bookend_and_capsular_status(\@orfs);
+    
+    # clean orfs for classification
+    my @cleaned_orfs = clean_orfs($orf_str, \@excluded_orfs);
+    
+    # store bookend and capsular statuses for aggregate profile
+    push(@store_bookend_status, $be_cluster_ref->{bookend_status});
+    push(@store_capsular_status, $be_cluster_ref->{capsular_status});
+    push(@store_capsular_location, $be_cluster_ref->{capsular_location});
+    
+    # store contig
+    $stored_contigs{$cluster_store{$cluster}{'contig'}}=1;
+    
+    # sanity check
+    if (!@cleaned_orfs) {
+        print " - WARNING: cluster $cluster has no ORFs left after excluding bookend sequences and capsular gene clusters\n";
+        
+        # create placeholder line for clusters with no valid ORFs
+	# One field per column of the output header (20 fixed columns, then one distance per profile). The row
+	# is also kept in $stored_output_line so that a genome with a single cluster and no outer-core genes
+	# still gets a complete row in the aggregate file.
+	my $placeholder = join("\t", $cluster, $orf_str, $cluster_store{$cluster}{contig}, "TBD", "NA", $be_cluster_ref->{bookend_status},
+	$be_cluster_ref->{capsular_status},	$be_cluster_ref->{capsular_location}, "NA", "NA",
+	"no outer-core genes detected after excluding bookend and capsule genes", (("NA") x 9), (("NA") x scalar(@cluster_ids))) . "\n";
+
+	# print placeholder
+	$placeholder = with_tail($placeholder, 'cluster', 'NA', 'NA', 'NA', $cluster_store{$cluster}{'contig'});
+	print $OUT_CLUST $placeholder;
+	$stored_output_line = $placeholder;
+	
+     }else{
+    	
+  	# process cluster
+    	my $cluster_result = process_cluster($cluster, \@cleaned_orfs, \@orf_ids, \@cluster_centroids, \@cluster_ids, \@raw_orfs);
+    	
+    	# build output line
+	my $output_line = join("\t",
+	    $cluster_result->{cluster_name},
+	    $orf_str, # cluster orfs
+	    $cluster_store{$cluster}{'contig'},
+	    "TBD",
+	    "NA", ## for complete profile assignment
+	    $be_cluster_ref->{bookend_status},
+	    $be_cluster_ref->{capsular_status},
+	    $be_cluster_ref->{capsular_location},
+	    $cluster_result->{assigned_group},
+	    $cluster_result->{assigned_profile},
+	    $cluster_result->{assignment_evidence},
+	    $cluster_result->{distance_ratio},
+	    $cluster_result->{orfs_in_profile},
+	    $cluster_result->{orfs_in_sample},
+	    $cluster_result->{orfs_present_in_profile_in_sample},
+	    $cluster_result->{orfs_present_in_profile_absent_in_sample},
+	    $cluster_result->{orfs_in_sample_not_in_profile},
+	    $cluster_result->{present_in_profile_absent_in_sample},
+	    $cluster_result->{present_in_sample_absent_in_profile},
+	    detect_novel_class(\@orfs),
+	    @{ $cluster_result->{distances} }
+	) . "\n";
+	
+	
+	# feedback to user
+	print "\t\t- ".scalar(@orfs)." ORFs
+	\t- Assigned to cluster: ".$cluster_result->{assigned_profile}."
+	\t- Distance Ratio: ".$cluster_result->{distance_ratio}."
+	\t- Number of loci present in assigned profile: ".$cluster_result->{orfs_in_profile}."
+	\t- Number of loci present in sample: ".$cluster_result->{orfs_in_sample}."
+	\t- Number of loci absent in assigned profile: ".$cluster_result->{orfs_present_in_profile_absent_in_sample}."
+	\t- Number of loci in sample not in profile: ".$cluster_result->{orfs_in_sample_not_in_profile}."\n";
+    	
+    	$output_line = with_tail($output_line, 'cluster', 'NA', 'NA', 'NA', $cluster_store{$cluster}{'contig'});
+
+    	# print to file
+    	print $OUT_CLUST $output_line;
+    	
+    	# replace stored line
+    	$stored_output_line = $output_line;
+
+	# --- novel class candidate detection ---
+	# A locus split over several contigs is judged ONCE, on its combined gene content (see the
+	# aggregate block below). Judging each contig fragment on its own made a fragment look like
+	# a novel class that "lacked" the genes sitting on the other contigs, and gave every genome
+	# of the same class a different fragment-level signature.
+	if ($novel_on && $cluster_count == 1){
+		evaluate_novelty($cluster, \@orfs, $cluster_result,
+		                 $be_cluster_ref->{bookend_status}, \@orf_ids_all,
+		                 \%novel_candidates, $novel_dist, $novel_ratio, $novel_min_orfs,
+		                                  detect_novel_class(\@orfs));
+	}
+    	
+    }
+
+   
+}close $OUT_CLUST;
+
+# process aggregate profile
+if ($cluster_count > 1) {
+
+    # join ORFs normally using ';'
+    # A locus that is bookend-complete on ONE cluster is contiguous from waaC to waaF, so it cannot also have
+    # genes elsewhere: classify from that cluster and report the rest as unplaced. (Pooling every cluster let a
+    # second set of cassette genes - a mixed strain or a duplicate - outvote the real locus.) With no, or
+    # several, complete clusters the clusters are pooled as before.
+    my @complete_idx = grep { $store_bookend_status[$_] eq 'complete' } 0 .. $#store_bookend_status;
+    my $locus_basis  = 'all_clusters';
+    my $locus_contig = 'NA';
+    my @agg_src      = @all_orfs;
+    my (@unplaced_raw, %unplaced_contig_h);
+    if (scalar(@complete_idx) == 1) {
+        my $ci = $complete_idx[0];
+        @agg_src      = @{ $store_cluster_orfs[$ci] };
+        $locus_basis  = 'bookended_complete_cluster';
+        $locus_contig = $store_cluster_contig[$ci];
+        for my $k (0 .. $#store_cluster_orfs) {
+            next if $k == $ci;
+            my @u = clean_orfs(join(';', @{ $store_cluster_orfs[$k] }), \@excluded_orfs);
+            next unless @u;
+            push @unplaced_raw, @u;
+            $unplaced_contig_h{ $store_cluster_contig[$k] } = 1;
+        }
+    } elsif (scalar(@complete_idx) > 1) {
+        $locus_basis = 'multiple_complete_clusters';
+    }
+    my $orf_str = join(';', @agg_src);
+
+    # clean up the list (still passes exclusions as before)
+    my @agg_cleaned = clean_orfs($orf_str, \@excluded_orfs);
+
+    # assume arrays of stored values for individual clusters
+    my @bookend_statuses   = @store_bookend_status;    # e.g., ("complete","partial","single_end_complete")
+    my @capsular_statuses  = @store_capsular_status;   # e.g., ("complete","incomplete","absent")
+    my @capsular_locations = @store_capsular_location;  # e.g., ("within_bookends","outside_bookends","none")
+
+    # --- set priorities ---
+    my @bookend_priority = qw(complete single_end_complete incomplete absent);
+    my @capsular_priority = qw(complete incomplete absent);
+    my @capsular_priority_locations = qw(within_bookends outside_bookends unknown none);
+    
+    # pick_highest_priority for each status
+    my $agg_bookend_status = pick_highest_priority(\@bookend_statuses, \@bookend_priority, "absent");
+    my $agg_capsular_status = pick_highest_priority(\@capsular_statuses, \@capsular_priority, "absent");
+    my $agg_capsular_location = pick_highest_priority(\@capsular_statuses, \@capsular_priority_locations, "none");
+    
+    # --- override capsular location if complete bookend and complete capsular loci exist ---
+    if (($agg_bookend_status eq "complete" || $agg_bookend_status eq "single_end_complete")
+    	&& $agg_capsular_status eq "complete"
+    	&& $agg_capsular_location ne "within_bookends") 
+	{
+    		$agg_capsular_location = "outside_bookends";
+    }
+
+    if (!@agg_cleaned) {
+        print " - WARNING: no ORFs remain in aggregate after exclusions\n";
+        
+        # create placeholder line for clusters with no valid ORFs
+	my $placeholder = join("\t", "aggregate_profile", $orf_str, scalar(keys(%stored_contigs)), "NA", $cluster_count,
+	$agg_bookend_status, $agg_capsular_status, $agg_capsular_location, "NA", "NA",
+	"no outer-core genes detected after excluding bookend and capsule genes", (("NA") x 9), (("NA") x scalar(@cluster_ids))) . "\n";
+
+	# print placeholder (to the aggregate file too, otherwise the genome is missing from LOS_summary.tab)
+	$placeholder = with_tail($placeholder, $locus_basis, 'NA', 'NA', 'NA', $locus_contig);
+	print $OUT_CLUST $placeholder;
+	print $OUT_AGG $placeholder;
+	
+    } else {
+        
+        print " - processing aggregate profile with ", scalar(@agg_cleaned), " ORFs\n";
+        
+        my $cluster_result = process_cluster(
+            "aggregate_profile",
+            \@agg_cleaned,
+            \@orf_ids,
+            \@cluster_centroids,
+            \@cluster_ids,
+        );
+
+        # nearest profile of the genes that were NOT used for the call (second locus / other strain / duplicate)
+        my ($unplaced_str, $unplaced_closest, $unplaced_contigs) = ('NA', 'NA', 'NA');
+        if (@unplaced_raw) {
+            my %seen; my @uniq = sort { $a <=> $b } grep { !$seen{$_}++ } @unplaced_raw;
+            $unplaced_str = join(';', @uniq);
+            my $ur = process_cluster("unplaced", \@uniq, \@orf_ids, \@cluster_centroids, \@cluster_ids);
+            my ($ud) = sort { $a <=> $b } @{ $ur->{distances} };
+            $unplaced_closest = $ur->{assigned_group} . '-' . $ur->{assigned_profile} . sprintf("(d=%.2f)", $ud);
+            $unplaced_contigs = join(';', sort keys %unplaced_contig_h);
+        }
+
+        # novel class candidate detection on the combined gene content of the whole locus
+        if ($novel_on){
+            evaluate_novelty('aggregate', \@agg_cleaned, $cluster_result,
+                             $agg_bookend_status, \@orf_ids,
+                             \%novel_candidates, $novel_dist, $novel_ratio, $novel_min_orfs,
+                             detect_novel_class(\@all_orfs));
+        }
+        
+        # build output line
+	my $output_line = join("\t",
+	    $cluster_result->{cluster_name},
+	    $orf_str, # cluster orfs
+	    scalar(keys(%stored_contigs)),
+	    "NA",
+	    $cluster_count,
+	    $agg_bookend_status,
+	    $agg_capsular_status,
+	    $agg_capsular_location,
+	    $cluster_result->{assigned_group},
+	    $cluster_result->{assigned_profile},
+	    $cluster_result->{assignment_evidence},
+	    $cluster_result->{distance_ratio},
+	    $cluster_result->{orfs_in_profile},
+	    $cluster_result->{orfs_in_sample},
+	    $cluster_result->{orfs_present_in_profile_in_sample},
+	    $cluster_result->{orfs_present_in_profile_absent_in_sample},
+	    $cluster_result->{orfs_in_sample_not_in_profile},
+	    $cluster_result->{present_in_profile_absent_in_sample},
+	    $cluster_result->{present_in_sample_absent_in_profile},
+	    detect_novel_class(\@all_orfs),
+	    @{ $cluster_result->{distances} }
+	) . "\n";
+	
+	# feedback to user
+	print "\t\t- ".scalar(@all_orfs)." ORFs
+	\t- Assigned to cluster: ".$cluster_result->{assigned_profile}."
+	\t- Distance Ratio: ".$cluster_result->{distance_ratio}."
+	\t- Number of loci present in assigned profile: ".$cluster_result->{orfs_in_profile}."
+	\t- Number of loci present in sample: ".$cluster_result->{orfs_in_sample}."
+	\t- Number of loci absent in assigned profile: ".$cluster_result->{orfs_present_in_profile_absent_in_sample}."
+	\t- Number of loci in sample not in profile: ".$cluster_result->{orfs_in_sample_not_in_profile}."\n";
+    	
+    	
+    	# print to file
+        $output_line = with_tail($output_line, $locus_basis, $unplaced_str, $unplaced_closest, $unplaced_contigs, $locus_contig);
+        print $OUT_AGG $output_line;
+    }
+    
+}elsif($cluster_count == 1){
+	
+	print " - storing single profile\n";
+	 
+	chomp $stored_output_line;
+	my @outline = split(/\t/, $stored_output_line, -1);
+	
+	# replace relevant output sections with 1s
+	$outline[2]="1";
+	$outline[3]="1";
+	$outline[-5] = 'single_cluster' if scalar(@outline) >= 5;   # locus_basis (the tail columns follow the distances)
+	
+	# print to file
+	my $output_line = join("\t", @outline) . "\n";
+	print $OUT_AGG $output_line;
+	
+}
+
+close $OUT_AGG;
+
+# - write novel class candidates - #
+if ($novel_on){
+
+	my $npath = $novel_out ne '' ? $novel_out : "$output/novel_classes.tab";
+	open my $NOV, '>', $npath or die " - ERROR: cannot write $npath: $!\n";
+
+	# header is identical to the profiles file so a curated row can be appended
+	# to profiles301.tab directly, followed by provenance columns
+	print $NOV join("\t", 'ORF#', @orf_ids_all), "\t",
+	      join("\t", qw(n_samples example_sample closest_profile closest_distance
+	                    distance_ratio confidence rule_flag evidence
+	                    extra_orfs missing_orfs)), "\n";
+
+	my $n = 0;
+	for my $sig (sort { $novel_candidates{$b}{'n'} <=> $novel_candidates{$a}{'n'} } keys %novel_candidates){
+
+		++$n;
+		my $c = $novel_candidates{$sig};
+		my %present = map { $_ => 1 } @{ $c->{'orfs'} };
+		my @vec = map { $present{$_} ? 1 : 0 } @orf_ids_all;
+
+		print $NOV join("\t", "novel-$n", @vec), "\t",
+		      join("\t", $c->{'n'}, $c->{'example'}, $c->{'closest'},
+		           sprintf("%.4f", $c->{'dist'}), sprintf("%.4f", $c->{'ratio'}),
+		           ($c->{'confidence'} // 'NA'), ($c->{'rule'} // 'NA'), ($c->{'evidence'} // 'NA'),
+		           $c->{'extra'}, $c->{'missing'}), "\n";
+	}
+	close $NOV;
+
+	if ($n){
+		print " - $n novel LOS class candidate(s) written to $npath\n";
+		print " - candidates are proposals for curation; profiles301.tab is NOT modified\n";
+	}else{
+		print " - no novel LOS class candidates detected\n";
+	}
+}
+
+exit;
+
+# Flag a cluster as a novel class candidate and accumulate it by ORF signature.
+#
+# A locus qualifies when it sits far from every reference profile, or cannot be
+# separated from its two closest profiles, AND carries ORFs the closest profile
+# does not contain, OR a curated mosaic rule fired for it.
+#
+# Bookend status is reported as a CONFIDENCE annotation, not an exclusion. An
+# incomplete bookend most often means a fragmented locus, so such candidates are
+# marked LOW confidence rather than discarded - a genuinely novel locus that is
+# also fragmented must not be silently suppressed.
+sub evaluate_novelty {
+
+	my ($cluster, $orfs_ref, $result, $bookend, $orf_ids_all_ref,
+	    $store, $max_dist, $max_ratio, $min_extra, $rule_flag) = @_;
+
+	my @dists = @{ $result->{distances} };
+	return unless @dists;
+	my ($min_dist) = sort { $a <=> $b } @dists;
+	my $ratio = $result->{distance_ratio};
+
+	my $extra_str = $result->{present_in_sample_absent_in_profile};
+	my @extra = ($extra_str && $extra_str ne 'NA') ? split(/;/, $extra_str) : ();
+
+	# a curated mosaic rule firing is itself sufficient evidence
+	my $rule_hit = (defined $rule_flag && $rule_flag ne 'NA' && $rule_flag ne '');
+
+	my $dist_hit = (scalar(@extra) >= $min_extra)
+	            && ($min_dist > $max_dist || $ratio > $max_ratio);
+
+	return unless ($rule_hit || $dist_hit);
+
+	# confidence from bookend completeness
+	my $confidence = ($bookend eq 'complete' || $bookend eq 'single_end_complete')
+	               ? 'HIGH' : 'LOW';
+
+	# Signature is the OUTER-CORE gene content: the same genes excluded from
+	# classification (bookends 1,2,12,13 and capsular 42-45) are excluded here,
+	# so a novel class is defined by its glycosyltransferase content and two
+	# genomes of the same mosaic merge even if capsular genes were split across a
+	# contig boundary.
+	my %excl = map { $_ => 1 } (1, 2, 12, 13, 42, 43, 44, 45);
+	my @sorted = sort { $a <=> $b } grep { !$excl{$_} } @$orfs_ref;
+	my $sig = join(",", @sorted);
+
+	if (exists $store->{$sig}){
+		$store->{$sig}{'n'}++;
+		# promote to HIGH if any sample of this pattern had complete bookends
+		$store->{$sig}{'confidence'} = 'HIGH' if $confidence eq 'HIGH';
+	}else{
+		$store->{$sig} = {
+			n          => 1,
+			orfs       => [@sorted],
+			example    => ($sample_name ne '' ? $sample_name : "cluster_$cluster"),
+			closest    => $result->{assigned_profile},
+			dist       => $min_dist,
+			ratio      => $ratio,
+			extra      => ($extra_str ne '' ? $extra_str : 'NA'),
+			missing    => $result->{present_in_profile_absent_in_sample},
+			confidence => $confidence,
+			rule       => ($rule_hit ? (split(/:/, $rule_flag))[0] : 'NA'),
+			evidence   => join("+", ($rule_hit ? 'rule' : ()), ($dist_hit ? 'distance' : ())),
+		};
+	}
+
+	print " - cluster $cluster flagged NOVEL_CANDIDATE [$confidence]",
+	      " (closest $result->{assigned_profile}, distance ", sprintf("%.3f", $min_dist),
+	      ", ratio ", sprintf("%.3f", $ratio),
+	      ($rule_hit ? ", rule ".(split(/:/,$rule_flag))[0] : ""),
+	      ", extra ORFs: ", ($extra_str ne '' ? $extra_str : 'none'), ")\n";
+
+	return;
+}
+
+# - Subroutines - #
+
+# append the tail columns (locus_basis, unplaced_orfs, unplaced_closest_profile, unplaced_contigs, locus_contig) to a row
+sub with_tail {
+    my ($line, @tail) = @_;
+    chomp $line;
+    return join("\t", $line, @tail) . "\n";
+}
+
+# Strip the orientation arrows written by cluster_ORFs, recover the bare ORF id,
+# and translate it to its profile column. Falls back to the leading integer when
+# the id is not in the map, which is correct for ORFs without allele variants.
+sub orf_to_column {
+
+	my ($raw, $map) = @_;
+
+	my $s = $raw;
+	$s =~ s/^\s+|\s+$//g;
+	$s =~ s/^(?:->|<-)//;
+	$s =~ s/(?:->|<-)$//;
+
+	my ($oid) = split(/:/, $s, 2);
+	return undef unless defined $oid && $oid =~ /^orf/;
+
+	return $map->{$oid} if exists $map->{$oid};
+
+	return ($oid =~ /orf(\d+)/) ? $1 : undef;
+}
+
+sub clean_orfs {
+    my ($orf_str, $excl_ref) = @_;
+    my @desc = split /;/, $orf_str;
+    my @clean;
+    for my $j (@desc) {
+       next if grep { $_ eq $j } @$excl_ref;
+       push @clean, $j;
+    }
+    return @clean;
+}
+
+sub process_cluster {
+    my ($name, $orf_list_ref, $orf_ids_ref, $centroids_ref, $cluster_ids_ref, $desc_ref) = @_;
+    my @orf_list    = @$orf_list_ref;
+    my @orf_ids     = @$orf_ids_ref;
+    my @centroids   = @$centroids_ref;
+    my @cluster_ids = @$cluster_ids_ref;
+    my @new_sample_orfs = @orf_list;
+    my @new_sample_desc = @$desc_ref if defined $desc_ref;
+
+    # --- Create binary sample vector ---
+    my @sample_vector = (0) x @orf_ids;
+    for my $orf (@orf_list) {
+        for my $i (0 .. $#orf_ids) {
+            if ($orf_ids[$i] == $orf) {
+                $sample_vector[$i] = 1;
+                last;
+            }
+        }
+    }
+
+    # --- Calculate Jaccard distances ---
+    my @distances = map { jaccard_distance(\@sample_vector, $_) } @centroids;
+
+    # --- Find closest and second closest ---
+    my @sorted_indices = sort { $distances[$a] <=> $distances[$b] } 0 .. $#distances;
+    my $min_idx = $sorted_indices[0];
+    my $assigned_profile = $cluster_ids[$min_idx];
+    my ($group, $profile) = split /-/, $assigned_profile;
+    my @closest_profile_vector = @{$centroids[$min_idx]};
+
+    my ($second_group, $second_profile) = ("NA", "NA");
+    if (@sorted_indices > 1) {
+        my $second_idx = $sorted_indices[1];
+        my $second_assigned_profile = $cluster_ids[$second_idx];
+        ($second_group, $second_profile) = split /-/, $second_assigned_profile;
+    }
+
+    my $ratio = distance_ratio_multiple(\@distances);
+
+    # --- Build lookup hashes ---
+    my %profile_orfs;
+    my %sample_orfs;
+    for my $i (0 .. $#orf_ids) {
+        $profile_orfs{$orf_ids[$i]} = 1 if $closest_profile_vector[$i];
+        $sample_orfs{$orf_ids[$i]}  = 1 if $sample_vector[$i];
+    }
+
+    # --- Compute ORF overlap metrics ---
+    my @present_in_both = grep { exists $sample_orfs{$_} && exists $profile_orfs{$_} } keys %sample_orfs;
+    my @in_profile_not_in_sample = grep { exists $profile_orfs{$_} && !exists $sample_orfs{$_} } keys %profile_orfs;
+    my @in_sample_not_in_profile = grep { exists $sample_orfs{$_} && !exists $profile_orfs{$_} } keys %sample_orfs;
+
+    my $cleaned_orfs = join(";", @orf_list);
+
+    # --- Assignment evidence tracking ---
+    my $assignment_evidence = "closest profile match";
+
+    # --- Subgroup A/B variant checks ---
+    # Class B is class A plus the cgtA-II gene orf522, which sits between orf9 and orf10 (9-522-10).
+    # B genomes carry orf9, so when a B profile row lacks orf9 (or the genome is one gene off a B row)
+    # the nearest row can be A1 or A2. orf522 is therefore the definitive B marker: an A1/A2 call with
+    # orf522 present is moved to the B subtype that matches it (A1 -> B1, A2 -> B2). B1/B2 calls made by
+    # distance are left as they are. The subtype is NEVER collapsed to a bare "B".
+    if ($profile =~ /^[AB][12]$/) {
+
+        my @target = (9, 522, 10);
+        my $target_str  = join(',', @target);
+        my $reverse_str = join(',', reverse @target);
+
+        my $found = 0;
+        my $b_evidence = "";
+
+        for my $i (0 .. $#new_sample_orfs - 2) {
+            my $window_str = join(',', @new_sample_orfs[$i .. $i + 2]);
+            if ($window_str eq $target_str || $window_str eq $reverse_str) {
+                $found = 1;
+                $b_evidence = "9-522-10";
+                last;
+            }
+        }
+        if (!$found && grep { $_ == 522 } @new_sample_orfs) {
+            $found = 1;
+            $b_evidence = "orf522 (cgtA-II) present";
+        }
+
+        if ($found) {
+            $assignment_evidence .= "; B variant ORF pattern ($b_evidence) detected";
+            if ($profile =~ /^A([12])$/) {
+                my $sub = $1;
+                $profile = "B$sub";
+                $assignment_evidence .= "; reassigned A$sub to B$sub";
+            }
+        }
+
+        # cgtA/cgtB allele columns (orf5/orf6 = type 1, orf502/orf602 = type 2) are a cross-check on the subtype
+        my %have = map { $_ => 1 } @new_sample_orfs;
+        my $n1 = scalar(grep { $have{$_} } (5, 6));
+        my $n2 = scalar(grep { $have{$_} } (502, 602));
+        if ($profile =~ /^([AB])([12])$/) {
+            my ($letter, $sub) = ($1, $2);
+            if (($sub eq '1' && $n2 > $n1) || ($sub eq '2' && $n1 > $n2)) {
+                $assignment_evidence .= "; WARNING: cgtA/cgtB alleles (orf5/6=$n1, orf502/602=$n2) disagree with subtype $letter$sub";
+            }
+        }
+    }
+
+    # --- Refresh closest profile vector if profile changed by B detection ---
+    # $closest_profile_vector must match the final assigned profile
+    # for ORF overlap metrics to be correct
+    for my $i (0 .. $#cluster_ids) {
+        if ($cluster_ids[$i] eq "$group-$profile") {
+            @closest_profile_vector = @{$centroids[$i]};
+            last;
+        }
+    }
+
+    # --- Definitive ORF overrides ---
+    # orf39 is present in P and H but not E
+    # orf39 + orf28 -> P; orf39 alone -> H
+    if ($profile eq "E") {
+        my %raw_orfs = map { $_ => 1 } @orf_list;
+        if ($raw_orfs{39}) {
+            if ($raw_orfs{28}) {
+                $profile = "P";
+                $group   = "2";
+                $assignment_evidence .= "; definitive ORF override: orf39+orf28 -> reassigned E to P";
+            } else {
+                $profile = "H";
+                $group   = "2";
+                $assignment_evidence .= "; definitive ORF override: orf39 (no orf28) -> reassigned E to H";
+            }
+        }
+    }
+
+    # orf41 is present in S (and I) but not J
+    # when Jaccard assigns J but orf41 present -> reassign to S
+    if ($profile eq "J") {
+        my %raw_orfs = map { $_ => 1 } @orf_list;
+        if ($raw_orfs{41}) {
+            $profile = "S";
+            $group   = "3";
+            $assignment_evidence .= "; definitive ORF override: orf41 present -> reassigned J to S";
+        }
+    }
+
+    # --- Return structured result ---
+    return {
+        cluster_name => $name,
+        cluster_orfs => $cleaned_orfs,
+        assigned_group => $group,
+        assigned_profile => $profile,
+        second_assigned_group => $second_group,
+        second_closest_profile => $second_profile,
+        distance_ratio => $ratio,
+        assignment_evidence => $assignment_evidence,
+        orfs_in_profile => scalar(keys %profile_orfs),
+        orfs_in_sample => scalar(@orf_list),
+        orfs_present_in_profile_in_sample => scalar(@present_in_both),
+        orfs_present_in_profile_absent_in_sample => scalar(@in_profile_not_in_sample),
+        orfs_in_sample_not_in_profile => scalar(@in_sample_not_in_profile),
+        present_in_profile_absent_in_sample => @in_profile_not_in_sample 
+            ? join(";", sort { $a <=> $b } @in_profile_not_in_sample) : "NA",
+        present_in_sample_absent_in_profile => @in_sample_not_in_profile 
+            ? join(";", sort { $a <=> $b } @in_sample_not_in_profile) : "NA",
+        distances => [@distances],
+    };
+}
+
+sub jaccard_distance {
+    my ($a, $b) = @_;
+    my ($intersection, $union) = (0, 0);
+    for my $i (0 .. $#$a) {
+        $intersection++ if $a->[$i] && $b->[$i];
+        $union++        if $a->[$i] || $b->[$i];
+    }
+    return $union ? 1 - ($intersection / $union) : 1;
+}
+
+sub distance_ratio_multiple {
+    my ($distances) = @_;
+    my @sorted = sort { $a <=> $b } @$distances;
+    return 0 if @sorted < 2;
+    return $sorted[0] / $sorted[1];
+}
+sub check_bookend_and_capsular_status {
+    my ($orf_array_ref) = @_;
+    my @orfs = @$orf_array_ref;
+
+    # ==================================================
+    # --- Identify BOOKEND pairs (1-2) and (12-13) ---
+    # ==================================================
+    my ($start_index, $end_index);
+    my $start_status = "absent";
+    my $end_status   = "absent";
+
+    # --- Search for 1-2 pair anywhere ---
+    # The pair may appear as 1,2 or 2,1: ORFs are ordered by contig coordinate,
+    # and a locus lying in the reverse direction on its contig is read waaM first.
+    # start_index is the index of the OUTER bookend (orf1).
+    for my $i (0 .. $#orfs - 1) {
+        if ($orfs[$i] == 1 && $orfs[$i + 1] == 2) {
+            $start_status = "complete";
+            $start_index  = $i;
+            last;
+        }
+        if ($orfs[$i] == 2 && $orfs[$i + 1] == 1) {
+            $start_status = "complete";
+            $start_index  = $i + 1;
+            last;
+        }
+    }
+    # If no full pair, check if either present
+    if ($start_status eq "absent") {
+        if (grep { $_ == 1 || $_ == 2 } @orfs) {
+            $start_status = "partial";
+            ($start_index) = grep { $orfs[$_] == 1 || $orfs[$_] == 2 } 0 .. $#orfs;
+        }
+    }
+
+    # --- Search for 12-13 pair anywhere ---
+    # likewise 12,13 or 13,12; end_index is the index of the OUTER bookend (orf13)
+    for my $i (0 .. $#orfs - 1) {
+        if ($orfs[$i] == 12 && $orfs[$i + 1] == 13) {
+            $end_status = "complete";
+            $end_index  = $i + 1;
+            last;
+        }
+        if ($orfs[$i] == 13 && $orfs[$i + 1] == 12) {
+            $end_status = "complete";
+            $end_index  = $i;
+            last;
+        }
+    }
+    # If no full pair, check if either present
+    if ($end_status eq "absent") {
+        if (grep { $_ == 12 || $_ == 13 } @orfs) {
+            $end_status = "partial";
+            ($end_index) = grep { $orfs[$_] == 12 || $orfs[$_] == 13 } 0 .. $#orfs;
+        }
+    }
+
+    # --- Combine overall bookend classification ---
+    my $bookend_status;
+    if ($start_status eq "complete" && $end_status eq "complete") {
+        $bookend_status = "complete";
+    } elsif (($start_status eq "complete" && $end_status eq "absent") ||
+             ($start_status eq "absent" && $end_status eq "complete")) {
+        $bookend_status = "single_end_complete";
+    } elsif ($start_status eq "partial" || $end_status eq "partial") {
+        $bookend_status = "incomplete";
+    } else {
+        $bookend_status = "absent";
+    }
+
+    # =====================================
+    # --- Identify CAPSULAR loci 42–45 ---
+    # =====================================
+    my @capsular_indices = grep { $orfs[$_] >= 42 && $orfs[$_] <= 45 } 0 .. $#orfs;
+    my $capsular_status   = "absent";
+    my $capsular_location = "none";
+
+    if (@capsular_indices) {
+        # Determine completeness
+        my %capsular_present = map { $_ => 1 } grep { $_ >= 42 && $_ <= 45 } @orfs;
+        if ($capsular_present{42} && $capsular_present{43} &&
+            $capsular_present{44} && $capsular_present{45}) {
+            $capsular_status = "complete";
+        } else {
+            $capsular_status = "incomplete";
+        }
+
+        # Determine whether within or outside the identified bookends
+        if (defined $start_index && defined $end_index && $start_index != $end_index) {
+            my $first_capsular_index = $capsular_indices[0];
+            my $last_capsular_index  = $capsular_indices[-1];
+            my ($lo_idx, $hi_idx) = $start_index < $end_index
+                                  ? ($start_index, $end_index) : ($end_index, $start_index);
+
+            if ($first_capsular_index > $lo_idx && $last_capsular_index < $hi_idx) {
+                $capsular_location = "within_bookends";
+            } else {
+                $capsular_location = "outside_bookends";
+            }
+        } else {
+            $capsular_location = "unknown";
+        }
+    }
+
+    # =====================================
+    # --- Return structured result ---
+    # =====================================
+    return {
+        bookend_status    => $bookend_status,
+        start_status      => $start_status,
+        end_status        => $end_status,
+        start_index       => defined $start_index ? $start_index : "NA",
+        end_index         => defined $end_index ? $end_index : "NA",
+        capsular_status   => $capsular_status,
+        capsular_location => $capsular_location,
+    };
+}
+
+sub pick_highest_priority {
+    my ($values_ref, $priority_ref, $default) = @_;
+    my @values   = @$values_ref;
+    my @priority = @$priority_ref;
+
+    for my $p (@priority) {
+        return $p if grep { $_ eq $p } @values;
+    }
+
+    return defined $default ? $default : ($priority[-1] // "NA");
+}

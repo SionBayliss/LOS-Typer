@@ -1,0 +1,282 @@
+#!/usr/bin/env perl
+
+use strict;
+use warnings;
+
+use Getopt::Long qw(GetOptions);
+use Pod::Usage;
+use List::Util qw(min);
+
+#### TO DO:
+## identify is cluster is on edge of contig by parseing fasta/gff - include in cluster info (i.e. CE for contig edge).  
+##### find start and end of cluster and include in output
+### maybe summarise size and len of blast hits per orf in output
+
+# cluster LOS ORFs across one or more contigs
+
+=head1  SYNOPSIS
+
+ cluster_ORFs -i /path/to/query_fasta -p /path/to/inputs/ -o path/to/output_dir/
+
+ input/output:
+ -i|--input	input genomic DNA fasta file [required]
+ -o|--output	output file [required]	
+ 
+ options:
+ -g|--gap	distance in bp of gap to split orf clusters [default: 5000]
+ 
+ -h|--help		usage information
+ 
+=cut
+
+# switch off buffering
+$|++;
+
+# command line options
+my $help = 0;
+
+my $input = '';
+my $output_dir = '';
+
+my $gap_distance = 5000;
+
+GetOptions(
+
+	'help|?' 	=> \$help,
+	
+	'input=s' 	=> \$input,
+	'output=s'	=> \$output_dir,
+	
+	'gap|g=i'	=> \$gap_distance,
+	
+			
+) or pod2usage(1);
+pod2usage(1) if $help;
+
+# check for mandatory input arguments
+pod2usage( {-message => q{input fasta is a required argument}, -exitval => 1, -verbose => 1 } ) if $input eq ''; 
+pod2usage( {-message => q{output is a required argument}, -exitval => 1, -verbose => 1 } ) if $output_dir eq '';
+
+# expand input and output files/directories
+die " - ERROR: input file (-i) not found.\n" unless -f "$input";
+
+# parse blast hits - identify relative direction  
+
+my %orf_storage;
+my %contig_locations;
+
+my $l_count = 0;
+open my $blast_fh, '<', $input or die $!;
+while (<$blast_fh>) {
+
+	++$l_count;
+	
+	# ignore header line
+	if ($l_count>1){
+
+		# store line
+		my $line = $_;
+		
+		my ($query, $subject, $identity, $alignment_length, $mismatches, $gap_opens,
+        	$q_start, $q_end, $s_start, $s_end, $evalue, $bit_score, $qlen) = split(/\t/, $line);
+        
+        	
+		# calculate percentage length of subject to query 
+		my @se = sort { $a <=> $b } ($s_start, $s_end);
+		my $hsp_len = ($se[1] - $se[0] +1); # +1 added for 1 indexing of blast hits
+		my $hsp_per_len = ( $hsp_len / $qlen )*100;   
+		my $hsp_mean_pos = ($se[0]+$se[1])/2;  
+   	    	
+   	    	# identify direction of the gene on the contig 
+   	    	my $qf = 1;
+   	    	$qf = 0 if (($q_end-$q_start)<0);
+   	    	my $sf = 1;
+   	    	$sf = 0 if (($s_end-$s_start)<0);
+   	    	
+   	    	my $forward = 1;
+   	    	$forward = 0 if ( ($sf==0 && $qf==1) || ($sf==1 && $qf==0) ); 
+   	    	
+   	    	# get orf ID
+        	my @desc = split(/\:/, $query, 4);
+		my $orfno = "$desc[0]:" . ($desc[1] // "NA") . ":" . ($desc[2] // "NA"); # orf id e.g. orf5:A1:ab1
+		
+		# store direction
+		$orfno = "->$orfno->" if $forward == 1;
+		$orfno = "<-$orfno<-" if $forward == 0;
+		
+   	    	# store relevant info. One entry per COPY of a gene (gene + contig), not one per gene: a gene that is
+   	    	# present on two contigs (e.g. waaF in a mixed-strain assembly) used to be stored once, and which copy
+   	    	# was kept depended on the order of the BLAST table, which is a hash order and changes between runs.
+   	    	my $okey = "$orfno\t$subject";
+		unless ($orf_storage{$okey}){
+			
+			# store info for hit
+			$orf_storage{$okey}{'start'} = $se[0]; # flipped to align with contig orientation 
+			$orf_storage{$okey}{'end'} = $se[1]; # flipped to align with contig orientation 
+			$orf_storage{$okey}{'mean'} = $hsp_mean_pos;
+			$orf_storage{$okey}{'per_id'} = $identity;
+			$orf_storage{$okey}{'per_len'} = $hsp_per_len;
+			$orf_storage{$okey}{'contig'} = $subject;
+			
+			# store orfs per contig
+			$contig_locations{$subject}{$okey} = 1;
+			
+		}
+	}			
+}
+close $blast_fh;
+
+# identify contigs containing orfs - check each cluster for bookend sequences, if not separate them if the orfs are > $gap nucleotides distant on the contig 
+my $cluster_count = 0;
+my %cluster_info;
+my %bookended_clusters;
+for my $i (sort keys %contig_locations){   # sorted: hash order made cluster numbering differ between runs
+
+	# store all orfs found on contig
+	my @current_orfs = keys %{$contig_locations{$i}};
+	
+	# Subset the hash based on @current_orfs
+	my %subset = map { $_ => $orf_storage{$_} } grep { exists $orf_storage{$_} } @current_orfs;
+
+	# Sort the subset by a specific field ('mean' in this case)
+	my @sorted_subset = sort { $subset{$a}{'mean'} <=> $subset{$b}{'mean'} || $a cmp $b } keys %subset;   # tie-break keeps the order reproducible
+	
+	# loop through sorted subset
+	foreach my $key (@sorted_subset) {
+   		my $entry = $subset{$key};
+   	}
+   	
+   	# check for bookend sequences ### this needs to either be better or removed ###
+   	$sorted_subset[0] =~ /(orf\d+)/;
+   	my $start_orf = $1;
+   	$sorted_subset[$#sorted_subset] =~ /(orf\d+)/;
+   	my $end_orf = $1;
+   	
+   	# a locus lying in the reverse direction on its contig is ordered waaV/waaF first
+   	my $fwd = defined($start_orf) && defined($end_orf) && ($start_orf eq "orf1" || $start_orf eq "orf2") && ($end_orf eq "orf12" || $end_orf eq "orf13");
+   	my $rev = defined($start_orf) && defined($end_orf) && ($start_orf eq "orf12" || $start_orf eq "orf13") && ($end_orf eq "orf1" || $end_orf eq "orf2");
+   	if ( $fwd || $rev ){
+   		
+   		# increment cluster count
+   		++$cluster_count;
+   		
+   		# store orfs in cluster
+   		$cluster_info {$cluster_count}{'orfs'} = [@sorted_subset];
+   		$cluster_info {$cluster_count}{'contig'} = $i;
+   		
+   		# record bookended cluster
+   		$bookended_clusters{$cluster_count} = 1;
+   		
+   		# feedback
+   		print " - Cluster $cluster_count: bookend sequences (orfs 1/2/12/13) identified at edges of cluster\n";
+   		
+   	}else{
+   	
+   		# separate out orfs connected by $gap nucleotides into orf_clusters.
+   		
+   		# loop through sorted orfs - identify distance between orfs 
+   		my @current_cluster = ();
+   		my $store = 0;
+   		for my $j (0..$#sorted_subset){
+   			
+   			# add current orf to the existing cluster
+   			my $c_orf = $sorted_subset[$j];
+   			push(@current_cluster, $c_orf);
+   			
+   			# check if it is on the last orf on the contig (i.e. last orf in array)#
+   			if ($j == $#sorted_subset){
+   				$store = 1;
+   			}
+   			# otherwise check if it is >$gap distance from the next gene on the contig
+   			else{
+   			
+   				# get start and end position of current orf.
+   				my @c_locations = ($orf_storage{$c_orf}{'start'}, $orf_storage{$c_orf}{'end'});
+   				
+   				# get start and end position of next orf.
+   				my $n_orf = $sorted_subset[$j+1];
+   				my @n_locations = ($orf_storage{$n_orf}{'start'}, $orf_storage{$n_orf}{'end'});
+   				
+   				# Calculate the minimum distance between the two arrays
+   				my $min_distance = min(map { abs($_ - $_) } @c_locations, @n_locations);
+				
+				# check minimum distance from each other
+				if ($min_distance > $gap_distance ){
+					$store = 1;
+				}
+			
+   			}
+   			   			
+   			# store current cluster  
+   			if ($store == 1) {
+   				
+   				# increment cluster count
+		   		++$cluster_count;
+		   		
+		   		# store orfs in cluster
+		   		$cluster_info {$cluster_count}{'orfs'} = [@current_cluster];
+		   		$cluster_info {$cluster_count}{'contig'} = $i;
+		   		
+		   		# reset vars
+		   		@current_cluster = ();
+   				$store = 0;
+   			}
+   			
+   		}
+   		
+   	}
+	
+}
+
+# summarise clusters to output file
+open CLUST, ">$output_dir/cluster_info.txt" or die $!;
+print CLUST "cluster_id\tcontig\tbookended_cluster\tcluster_orfs\n";
+my $be_store = 0;
+my %contigs;
+for my $c_no (sort keys %cluster_info){
+	
+	# print ordered orfs
+	my $orf_out = join(";", map { (split(/\t/, $_, 2))[0] } @{$cluster_info {$c_no}{'orfs'}} );	
+	
+	# check bookend
+	my $be = "0";
+	if($bookended_clusters{$c_no}){
+		$be="1";
+		$be_store = 1;
+	}
+	
+	# store contig
+	$contigs{$cluster_info {$c_no}{'contig'}}=1;
+	
+	# print to file
+	my $clust_outline = sprintf("%s\t%s\t%s\t%s\n", $c_no, $cluster_info {$c_no}{'contig'}, $be, $orf_out);
+	print CLUST $clust_outline;
+		
+}close CLUST;
+
+# aggregated orfs
+my @agg_orfs = ();
+for my $c_no (sort keys %cluster_info){
+	
+	for (@{$cluster_info {$c_no}{'orfs'}}){
+		push(@agg_orfs, (split(/\t/, $_, 2))[0]);
+	}	
+		
+}
+
+# store relevant info for output in additional fields of aggregated profile
+my $contig_count = keys(%contigs);
+my $be_single_cluster = 0;
+$be_single_cluster = 1 if( ($cluster_count == 1) && ($be_store == 1)); # only consider bookended cluster IF one contig and BE genes at end of cluster
+
+# store aggregated ORFs
+open ORFS, ">$output_dir/aggregated_orfs.txt" or die $!;
+print ORFS "cluster_id\tcontig\tbookended_cluster\tcluster_orfs\n";
+my $agg_orfs_out = join(";", @agg_orfs);
+print ORFS "$contig_count\t$cluster_count\t$be_single_cluster\t$agg_orfs_out\n";
+close ORFS;
+
+# feedback
+print " - $cluster_count cluster(s) of LOS ORFs identified\n";
+exit;
+

@@ -1,0 +1,424 @@
+#!/usr/bin/env perl
+
+use strict;
+use warnings;
+
+use Getopt::Long qw(GetOptions);
+use Pod::Usage;
+
+# BLAST reference LOS gene sequence panel - filter hits on variable criteria
+
+# remove dedup file and set it to output file
+## TO DO: set variable blast filtering criteria per loci = discuss with Craig
+
+=head1  SYNOPSIS
+
+ blast_filter -i /path/to/query.fasta -p /path/to/inputs. -o path/to/output_dir/
+
+ input/output:
+ -i|--input	input genomic DNA fasta file [required]
+ -r|--reference	path to reference AA sequence [required]
+ -o|--output	output file [required]	
+ 
+ options:
+ --perID	percentage ID of blast HSP [default: 90%]
+ --perLen	percentage length of blast HSP to query length [default: 90%]
+ 
+ -h|--help	usage information
+ 
+=cut
+
+# switch off buffering
+$|++;
+
+# command line options
+my $help = 0;
+
+my $ref = '';
+my $sample_file = '';
+my $output_dir = '';
+
+my $per_len_thresh = 90;
+my $per_id_thresh = 90;
+my $bookend_id    = 80;   # relaxed threshold for the conserved bookend ORFs (1,2,12,13)
+
+my $gene_dedup_off = 0;
+my $pos_dedup_off = 0;
+my $pos_overlap = 50;
+
+GetOptions(
+
+	'help|?' 	=> \$help,
+	
+	'input=s' 	=> \$sample_file,
+	'reference=s' 	=> \$ref,
+	'output=s'	=> \$output_dir,
+	
+	'perID=i'	=> \$per_id_thresh,
+	'bookendID=i'	=> \$bookend_id,
+	'perLen=i'	=> \$per_len_thresh,
+	
+	'gDedupOff' 	=> \$gene_dedup_off,
+	'pDedupOff' 	=> \$pos_dedup_off,
+	'posOverlapPer' => \$pos_overlap,
+			
+) or pod2usage(1);
+pod2usage(1) if $help;
+
+# check for mandatory input arguments
+pod2usage( {-message => q{input fasta is a required argument}, -exitval => 1, -verbose => 1 } ) if $sample_file eq ''; 
+pod2usage( {-message => q{reference file path is a required argument}, -exitval => 1, -verbose => 1 } ) if $ref eq ''; 
+pod2usage( {-message => q{output is a required argument}, -exitval => 1, -verbose => 1 } ) if $output_dir eq '';
+
+# expand input and output files/directories
+die " - ERROR: input file (-i) not found.\n" unless -f "$sample_file";
+die " - ERROR: reference file (-r) not found.\n" unless -f "$ref";
+
+# set blast output path
+my $blast_output = "$output_dir/blast_results.txt";
+
+# (0.5.2 and earlier ran makeblastdb here, which wrote .nhr/.nin/.nsq files next to the input FASTA. blastn -subject
+# does not need a database, the files were deleted again at the end, and they broke read-only input folders and
+# concurrent runs on the same genome, so they are no longer created.)
+
+# run blastn
+print " - running BLASTn\n";
+system('blastn', '-query', $ref, '-subject', $sample_file, '-out', $blast_output,
+       '-outfmt', '6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen');  
+
+
+# set various output hashes
+my %hits; # working variable
+my %initial_hits; # initial data
+my %gene_hits; # hits filtered by gene and by location
+my %location_hits; # hits filtered by location - removing duplicate gene hits in same location
+
+# count hits and number after each step
+my $initial_hit_count = 0;
+my $seqlen_hits = 0;
+my $gene_hits = 0;
+my $location_hits = 0;
+my $working_hit_count = 0;
+
+# open filtered hit file to include removed hits and justification for removal 
+my $rem_file = "$output_dir/removed_blast_hits.txt";
+open REM,  '>', $rem_file  or die "Could not open removed blast hit file: $!\n"; 
+print REM "qseqid\tsseqid\tpident\tlength\tmismatch\tgapopen\tqstart\tqend\tsstart\tsend\tevalue\tbitscore\tqlen\thsp_len\tperc_len\tfilter\n";
+
+# read BLAST hits into array of hashrefs by query and subject - filter by percentage length and percetage ID
+open IN,  '<', $blast_output  or die "Could not open input file: $!\n";
+while (<IN>) {
+    
+    chomp;
+    
+    my ($query, $subject, $identity, $alignment_length, $mismatches, $gap_opens,
+        $q_start, $q_end, $s_start, $s_end, $evalue, $bit_score, $qlen) = split(/\t/);
+        
+    # calculate percentage length of subject to query 
+    my @se = sort { $a <=> $b } ($s_start, $s_end);
+    my $hsp_len = ($se[1] - $se[0] +1); # +1 added for 1 indexing of blast hits
+    my $hsp_per_len = ( $hsp_len / $qlen )*100; 
+
+    # The conserved bookend ORFs (waaC=1, waaM=2, waaV=12, waaF=13) anchor the
+    # locus. A divergent LOS class still carries recognisable bookends, so they
+    # are filtered at a relaxed identity/length (--bookendID) while outer-core
+    # genes keep the stricter --perID/--perLen cut-offs. Without this, a complete
+    # genome of a divergent class is mislabelled as having incomplete bookends.
+    my ($qorf) = ($query =~ /orf(\d+)/);
+    my $is_bookend = (defined $qorf && ($qorf==1 || $qorf==2 || $qorf==12 || $qorf==13)) ? 1 : 0;
+    # The relaxed bookend cut-off is never stricter than the main cut-off: a user
+    # running with --perid 50 must not have the bookends held to 80%.
+    my $id_cut  = $is_bookend ? ($bookend_id < $per_id_thresh  ? $bookend_id : $per_id_thresh)  : $per_id_thresh;
+    my $len_cut = $is_bookend ? ($bookend_id < $per_len_thresh ? $bookend_id : $per_len_thresh) : $per_len_thresh;
+
+    # filter hit on percentage ID and percentage length
+    if ( ($hsp_per_len>=$len_cut) && ($identity>=$id_cut) ){
+      
+	    # store the hit details in a structured way
+	    push @{$hits{$query}{$subject}}, {
+		line       => $_,
+		query      => $query,
+		subject    => $subject, 
+		identity   => $identity, 
+		alignment_length => $alignment_length, 
+		mismatches => $mismatches, 
+		gap_opens  => $gap_opens,
+		q_start    => $q_start,
+		q_end      => $q_end,
+		s_start    => $s_start,
+		s_end      => $s_end,
+		evalue     => $evalue, 
+		bit_score  => $bit_score, 
+		qlen       => $qlen,
+		hsp_len	   => $hsp_len,
+		hsp_per_len => $hsp_per_len
+	    };
+		
+		# retained hits
+		++$seqlen_hits;
+    }else{
+    
+    	# create justification for removal
+    	my @just = ();
+    	if ($identity<$id_cut){
+    		push (@just, "\%ID<$id_cut");
+    	}
+    	if ($hsp_per_len<$len_cut){
+    		push (@just, "\%Length<$len_cut");
+    	}
+    	my $just = join(":", @just);
+    	
+    	# store justification for removal    	
+    	print REM "$_\t$hsp_len\t$hsp_per_len\t$just\n";
+    	
+    }
+    
+    ++$initial_hit_count;
+
+}
+close IN;
+
+# store initial hits 
+%initial_hits = %hits;
+$working_hit_count = $seqlen_hits;
+
+# feedback
+my $removed_hits = $initial_hit_count - $seqlen_hits;
+print " - $seqlen_hits hits retained from $initial_hit_count ($removed_hits filtered)\n";
+
+# Deduplicate BLAST hits based on % overlap — highest scoring hits are saved, lower scoring hits removed
+unless ($gene_dedup_off){
+	
+	print " - Filtering to remove duplicate hits per unique loci per location\n";
+	
+	for my $query (sort keys %hits) {
+	
+	    for my $subject (sort keys %{$hits{$query}}) {
+	    
+		# Sort hits by bit score in descending order
+		my @sorted_hits = sort { $b->{bit_score} <=> $a->{bit_score} } @{$hits{$query}{$subject}};
+		
+		# Deduplicate hits based on % overlap
+		my @non_overlapping_hits;
+		my $temp_selected = "";
+		for my $i (0 .. $#sorted_hits) {
+		    my $keep = 1;
+		    for my $selected_hit (@non_overlapping_hits) {
+		    
+		        # Ensure start-end is in ascending order prior to calculating overlap
+		        my @se1 = sort { $a <=> $b } ($sorted_hits[$i]{s_start}, $sorted_hits[$i]{s_end});
+		        my @se2 = sort { $a <=> $b } ($selected_hit->{s_start}, $selected_hit->{s_end});
+		        
+		        my $s_overlap_percent = overlap(
+		            $se1[0], $se1[1],
+		            $se2[0], $se2[1]
+		        );
+
+		        if ($s_overlap_percent > $pos_overlap) {
+		            $keep = 0;
+		            $temp_selected = $selected_hit;
+		            last;
+		        }
+		    }
+		    
+		    # Retain highest scoring non-overlapping hits for comparison to future iterations
+		    push @non_overlapping_hits, $sorted_hits[$i] if $keep;
+		    
+		    # Store non-overlapping hits
+		    if ($keep) {
+		        
+		        push @{$gene_hits{$query}{$subject}}, $sorted_hits[$i];
+		        
+		    }else{
+		    
+		    	# create justification
+		    	my $just = "ALLELE_CONFLICT: $temp_selected->{query}||$temp_selected->{subject}||$temp_selected->{identity}\n";
+		    	my $temp_out = join("\t", $sorted_hits[$i]->{line}, $sorted_hits[$i]->{hsp_len}, $sorted_hits[$i]->{hsp_per_len}, $just);
+		    	print REM $temp_out."\n";
+		    
+		    }
+		}
+	    }
+	}
+	
+	# set working data
+	%hits = %gene_hits;
+	
+	# count retained hits
+	for my $query (sort keys %hits) {
+	    for my $subject (sort keys %{$hits{$query}}) {
+	    ++$gene_hits;
+	    };
+        };
+        
+        # summarise
+        my $removed_gene_hits = $working_hit_count - $gene_hits;
+        print " - $removed_gene_hits removed by position by gene filtering\n";
+        $working_hit_count = $gene_hits;
+}
+
+# filter on only location - makes the above step redundent but allows for archiving of filtering justification
+unless ($pos_dedup_off){
+	
+	print " - Filtering to remove overlapping hits per location\n";
+
+	# store all unique contig locations 
+	my %unique_contigs;
+	for my $query (sort keys %hits) {
+	    for my $subject (sort keys %{$hits{$query}}) {
+		$unique_contigs{$subject} = 1;
+	    }  
+	}
+	
+	# store data per contig not her query
+	my %temp_hits = ();
+	foreach my $query (sort keys %hits) {
+	    foreach my $subject (keys %{ $hits{$query} }) {		    
+		push @{ $temp_hits{$subject} }, @{ $hits{$query}{$subject} };
+	    }
+	}
+	
+	# loop through each location 
+	for my $contig (sort keys %unique_contigs) {
+	
+		# Sort current hits by bit score in descending order
+		my @sorted_hits = sort { $b->{bit_score} <=> $a->{bit_score} } @{ $temp_hits{$contig} };
+		
+		# Deduplicate hits based on % overlap
+		my @non_overlapping_hits;
+		my $temp_selected = "";
+		for my $i (0 .. $#sorted_hits) {
+		    my $keep = 1;
+		    for my $selected_hit (@non_overlapping_hits) {
+		    
+			# Ensure start-end is in ascending order prior to calculating overlap
+			my @se1 = sort { $a <=> $b } ($sorted_hits[$i]{s_start}, $sorted_hits[$i]{s_end});
+			my @se2 = sort { $a <=> $b } ($selected_hit->{s_start}, $selected_hit->{s_end});
+			
+			my $s_overlap_percent = overlap(
+			    $se1[0], $se1[1],
+			    $se2[0], $se2[1]
+			);
+
+			if ($s_overlap_percent > $pos_overlap) {
+			    $keep = 0;	 
+			    $temp_selected = $selected_hit;
+			    last;
+			}
+		    }
+		   	    
+		    # Store non-overlapping hits for printing
+		    if ($keep) {
+		    	
+		    	# Retain highest scoring non-overlapping hits for comparison to future iterations
+		   	push @non_overlapping_hits, $sorted_hits[$i];
+		    	
+		    	# store in original format for output to downstream analysis
+		    	my $line = $sorted_hits[$i]{line};
+		    	
+		    	my ($query, $subject, $identity, $alignment_length, $mismatches, $gap_opens, $q_start, $q_end, $s_start, $s_end, $evalue, $bit_score, $qlen) = split(/\t/, $line);
+		    	
+		    	# store hit based on query/subject in original format		    	
+			push @{$location_hits{$query}{$subject}}, $sorted_hits[$i];
+		   
+		    }
+		    else{
+		    
+		    	# create justification
+		    	my $just = "LOCATION_CONFLICT: $temp_selected->{query}||$temp_selected->{subject}||$temp_selected->{identity}\n";
+		    	my $temp_out = join("\t", $sorted_hits[$i]->{line}, $sorted_hits[$i]->{hsp_len}, $sorted_hits[$i]->{hsp_per_len}, $just);
+		    	print REM $temp_out."\n";
+		    	
+		    }
+		    
+		}
+		
+	}
+		
+	# set working data
+	%hits = %location_hits;
+	
+	# count retained hits
+	for my $query (sort keys %hits) {
+	    for my $subject (sort keys %{$hits{$query}}) {
+	    ++$location_hits;
+	    };
+        };
+        
+        # summarise
+        my $removed_location_hits = $working_hit_count - $location_hits;
+        print " - $removed_location_hits removed by location based filtering\n";
+        $working_hit_count = $location_hits;
+}
+
+# close filtered hit file 
+close REM;
+
+# summarise filtering
+my $complete_filtered_count = $initial_hit_count - $working_hit_count; 
+print " - $working_hit_count retained after filtering ($complete_filtered_count filtered)\n";
+
+# Store contig locations and retained ORFs of retained/unfiltered hits
+my %contig_locations;
+my %orf_storage;
+
+# Write retained hits to output file
+open my $FILT, ">", "$output_dir/filtered_blast.txt" or die $!;
+print $FILT "qseqid\tsseqid\tpident\tlength\tmismatch\tgapopen\tqstart\tqend\tsstart\tsend\tevalue\tbitscore\tqlen\tperc_len\n";
+
+# identify repeated orfs 
+for my $query (sort keys %hits) {
+    for my $subject (sort keys %{$hits{$query}}) {
+    
+        # Loop over each retained hit
+        for my $hit (@{$hits{$query}{$subject}}) {
+        
+            # Store ORFs and contig locations
+            my @desc = split /:/, $query;
+            my $orfno = $desc[0];
+            $orf_storage{$orfno}++;
+            $contig_locations{$subject} = 1;
+            
+            # Print retained hits — assuming your line string is preformatted and stored in $hit->{line}
+            print $FILT $hit->{line}, "\t", $hit->{hsp_per_len}, "\n";
+        }
+    }
+}
+close $FILT;
+
+# summarise how many contigs contained putative LOS orfs
+my $contig_no = keys(%contig_locations);
+
+# summarise how many orfs found by BLAST
+my $orf_no = keys(%orf_storage);
+my @orfs_found = sort keys(%orf_storage);
+
+# feedback
+print " - $orf_no unique LOS ORFs found on $contig_no contig(s)\n";
+print " - LOS ORFs found in sample: @orfs_found\n";
+
+
+exit;
+
+# subroutine to calculate overlap percentage
+sub overlap {
+    my ($start1, $end1, $start2, $end2) = @_;
+
+    # Determine the range of overlap
+    my $overlap_start = $start1 > $start2 ? $start1 : $start2;
+    my $overlap_end   = $end1 < $end2 ? $end1 : $end2;
+
+    # Calculate the length of overlap
+    my $overlap_len = $overlap_end - $overlap_start + 1;
+
+    # Return 0 if there is no overlap
+    return 0 if $overlap_len <= 0;
+
+    # Calculate the percentage of overlap relative to the shorter interval
+    my $len1 = $end1 - $start1 + 1;
+    my $len2 = $end2 - $start2 + 1;
+    my $shorter_len = $len1 < $len2 ? $len1 : $len2;
+
+    return ($overlap_len / $shorter_len) * 100;
+}
+

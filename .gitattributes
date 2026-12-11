@@ -1,0 +1,10 @@
+# Keep Unix (LF) line endings for everything LOStyper reads, whatever the platform or Git settings.
+* text=auto
+scripts/* text eol=lf
+*.tab text eol=lf
+*.fasta text eol=lf
+*.fas text eol=lf
+*.cff text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.py text eol=lf

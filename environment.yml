@@ -1,0 +1,8 @@
+name: lostyper
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - perl            # tested with 5.32; only core modules are used (Getopt::Long, Pod::Usage, File::Basename, File::Spec, Cwd, Text::Wrap, List::Util)
+  - blast>=2.12     # provides blastn; tested with BLAST+ 2.17.0
+  - python>=3.8     # only for tests/run_tests.py (standard library only)

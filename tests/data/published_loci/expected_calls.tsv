@@ -1,0 +1,30 @@
+file	expected_profile_at_90_90	expected_profile_at_50_50	genbank_accession	genbank_header
+class_A_AF215659.fasta	1-A1	1-A1	AF215659	>AF215659.1 Campylobacter jejuni lipooligosaccharide biosynthesis locus, partial sequence
+class_A2_AF400048.fasta	1-A2	1-A2	AF400048	>AF400048.1 Campylobacter jejuni strain ATCC 43438 heptosyltransferase I (waaC) gene, partial cds; lipid A biosynth
+class_B1_AF401528.fasta	1-B1	1-B1	AF401528	>AF401528.1 Campylobacter jejuni heptosyltransferase I (waaC) gene, partial cds; lipid A biosynthesis acyltransfera
+class_B2_AF401529.fasta	1-B2	1-B2	AF401529	>AF401529.1 Campylobacter jejuni O:23 heptosyltransferase I (waaC) gene, partial cds; lipid A biosynthesis acyltran
+class_C_AY044156.fasta	1-C	1-C	AY044156	>AY044156.1 Campylobacter jejuni heptosyltransferase I (waaC) gene, partial cds; lipid A biosynthesis acyltransfera
+class_D_AF400669.fasta	3-D	3-D	AF400669	>AF400669.1 Campylobacter jejuni strain LIO87 lipo-oligosaccharide biosynthesis locus, partial sequence
+class_E_EU404105.fasta	2-E	2-E	EU404105	>EU404105.1 Campylobacter jejuni strain RM1552 class E lipooligosaccharide biosynthesis gene locus, partial se
+class_F_EU404108.fasta	3-F	3-F	EU404108	>EU404108.1 Campylobacter jejuni strain RM3415 class F lipooligosaccharide biosynthesis gene locus, partial se
+class_G_AY436358.fasta	4-G	4-G	AY436358	>AY436358.1 Campylobacter jejuni strain ATCC43437 lipooligosaccharide biosynthesis locus, partial sequence
+class_H_EU404106.fasta	2-H	2-H	EU404106	>EU404106.1 Campylobacter jejuni strain RM1553 class H lipooligosaccharide biosynthesis gene locus, partial se
+class_I_EU404107.fasta	3-I	3-I	EU404107	>EU404107.1 Campylobacter jejuni strain RM1850 class I lipooligosaccharide biosynthesis gene locus, partial se
+class_J_EU404104.fasta	3-J	3-J	EU404104	>EU404104.1 Campylobacter jejuni strain RM1508 class J lipooligosaccharide biosynthesis gene locus, partial se
+class_K_EF143353.fasta	3-K	3-K	EF143353	>EF143353.1 Campylobacter jejuni strain RM2227 class K lipooligosaccharide biosynthesis gene locus, partial se
+class_L_EU404111.fasta	4-L	4-L	EU404111	>EU404111.1 Campylobacter jejuni strain RM3435 class L lipooligosaccharide biosynthesis gene locus, partial se
+class_M_EF140720.fasta	1-M	1-M	EF140720	>EF140720.1 Campylobacter jejuni strain RM1503 class M lipooligosaccharide biosynthesis gene locus, partial se
+class_N_AY816330.fasta	3-N	3-N	AY816330	>AY816330.1 Campylobacter jejuni subsp. doylei strain RM2095 lipooligosaccharide biosynthesis locus, partial s
+class_O_EF143352.fasta	2-O	2-O	EF143352	>EF143352.1 Campylobacter jejuni strain RM3423 class O lipooligosaccharide biosynthesis gene locus, partial sequenc
+class_P_AY943308.fasta	2-P	2-P	AY943308	>AY943308.1 Campylobacter jejuni strain GB4 LOS gene locus, partial sequence
+class_Q_EU404112.fasta	3-Q	3-Q	EU404112	>EU404112.1 Campylobacter jejuni strain RM3437 class Q lipooligosaccharide biosynthesis gene locus, partial se
+class_R_AY962325.fasta	1-R	1-R	AY962325	>AY962325.1 Campylobacter jejuni subsp. jejuni strain GC149 LOS gene locus, partial sequence
+class_S_EU404110.fasta	3-S	3-S	EU404110	>EU404110.1 Campylobacter jejuni strain RM3419 class S lipooligosaccharide biosynthesis gene locus, partial se
+class_B1_CP000538_locus.fasta	1-B1	1-B1	CP000538.1:1069796-1081748	>CP000538.1_B1_locus_1069796-1081748 81-176 LOS locus orf2-orf12
+class_B2_AY422196.fasta	1-B2	1-B2	AY422196	>AY422196.1 Campylobacter jejuni putative heptosyltransferase I gene, partial cds; putative lipid A biosynthesis ac
+class_C_AF400047.fasta	1-C	1-C	AF400047	>AF400047.1 Campylobacter jejuni heptosyltransferase I (waaC) gene, partial cds; lipid A biosynthesis acyltransfera
+class_C_AL111168_locus.fasta	1-C	1-C	AL111168.1:1067480-1080957	>AL111168.1:1067480-1080957 Campylobacter jejuni subsp. jejuni NCTC 11168 complete genome
+class_Z_CP028185_locus.fasta	3-Z	3-Z	CP028185.1:1664567-1675732	>CP028185.1:1664567-1675732 Campylobacter jejuni CFSAN054107 LOS locus waaC-waaF (class Z of Hameed et al. 2022)
+class_Vole_ADGM01000014_locus.fasta	3-Vole	3-Vole	ADGM01000014.1:98934-110078	>ADGM01000014.1:98934-110078 Campylobacter jejuni 414 (bank vole, ST-3704) LOS locus waaC-waaF (class Y of Hameed et al. 2022)
+class_Water_CM000854_locus.fasta	3-Water	3-Water	CM000854.1:1183959-1205532	>CM000854.1:1183959-1205532 Campylobacter jejuni 1336 (water/wildlife clade, ST-841) LOS locus waaC-waaF (class X of Hameed et al. 2022)
+class_X_161311_locus.fasta	3-X	3-X	161311_PDT000141038_2:contig00001:75542-88754	>161311_PDT000141038_2 contig00001:75542-88754 US cattle LOS locus waaC-waaF (class X of LOStyper; GenBank accession to be added)

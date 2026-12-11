@@ -1,0 +1,21 @@
+# run outputs
+craig_data/
+example/results/
+output*/
+*_out/
+LOS_summary.tab
+novel_classes_run.tab
+# editors / OS
+.DS_Store
+*.swp
+# python
+__pycache__/
+*.pyc
+# run outputs written by the tools
+timing.tsv
+benchmark.tsv
+run_info.txt
+inputs_used/
+
+# but keep the committed example output
+!example/expected_LOS_summary.tab

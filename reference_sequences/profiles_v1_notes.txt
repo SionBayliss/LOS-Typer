@@ -1,0 +1,21 @@
+profiles313.tab / reference_orfs313.fasta: notes on revision 313 (2026-11-23)
+=============================================================================
+The 35 profile rows of profiles312.tab and the 87 ORFs of reference_orfs306.fasta are unchanged (checked cell by cell).
+Four rows and 28 ORFs were added. ORF headers: >orfN:class:groups:annotation. Each new ORF has its own number and column.
+
+3-Z      ORFs 82-86     Hameed et al. 2022 class Z. CFSAN054107, CP028185.1 (Thailand 2014), CDS C9J79_08700-C9J79_08720 (392, 379, 399, 383, 382 aa).
+                        Also the LOS locus of 13 of 1,000 US chicken genomes (99.9% nt over 11.1 kb; 9 proteins 100% identical).
+3-Vole   ORFs 87-91     Hameed et al. 2022 class Y. Strain 414, ADGM01000014.1 (whole genome GCF_000163995.1), CDS C414_000240112-C414_000240116
+                        (392, 379, 397, 383, 383 aa). Bank-vole isolate (Hepworth et al. 2011), ST-3704. ANI 90.8-91.2% to C. jejuni references.
+3-X      ORFs 92-99     Cattle locus. Predicted ORFs g4-g11 of US cattle genome 161311 (391, 326, 313, 297, 183, 360, 233, 375 aa).
+                        17 US cattle genomes (7 STs), 4 Peruvian C. jejuni genomes (149839_CAM011420_057980, 149871_CAM012132_061119, 151446_CAM015460_075856, 158451_CAA04096_010565).
+                        Replaces Hameed's X as the meaning of "X". In the combined Cj+Cc tables the row uses the C. coli class II columns instead (118-125, 145).
+3-Water  ORFs 200-202, 204-206, 209, 210, 212, 213 (10 ORFs; 15 genes with the bookends and orf3)
+                        Hameed et al. 2022 class X. Strain 1336, CM000854.1 (ST-841; water/wildlife clade; ANI 96.5-97.1% to C. jejuni references).
+                        Left out: orf203 (hit one 2-W genome and 6 C. coli genomes), orf207, orf208, orf211, orf214 (capsule-region genes in typical C. jejuni).
+                        The locus of strain 1336 has a 1,350-N gap 770 bp after waaF, so the waaF-gmhA region could not be assessed.
+
+Why these four were added and not left as UNDETERMINED: the cattle and chicken loci each occur in many lineages, and Hameed's X, Y and Z were published
+classes; leaving them out made the tool silent about published loci. Why X changed hands: see the manuscript (Results 3.6) and PROFILE_TABLE.md.
+Prefix 3 was chosen because orf3 is present and no sialylation genes are; it is a convention, not evidence of descent.
+Names Vole and Water are provisional (Craig Parker, 23 Nov 2026) and may be changed before release.

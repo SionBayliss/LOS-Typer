@@ -1,0 +1,693 @@
+#!/usr/bin/env perl
+
+use strict;
+use warnings;
+
+use Getopt::Long qw(GetOptions);
+use Pod::Usage;
+use File::Basename;
+use File::Spec;
+use Digest::MD5 qw(md5_hex);
+use Time::HiRes ();     # core module: sub-second timing (0.5.4)
+
+# Campylobacter LOS typing pipeline
+#
+# Driver for the four-step core pipeline:
+#   blast_dedup_filter          BLAST the reference ORFs against the genome and filter the hits
+#   cluster_ORFs                order the surviving hits along each contig and group them into loci
+#   match_clusters_to_profiles  assign the nearest class profile
+#   (this script)               per-genome call review and the run summary
+#
+# --novel additionally flags candidate novel/mosaic classes for curation.
+
+=head1  SYNOPSIS
+
+ LOStyper -r /path/to/reference_orfs.fasta -p /path/to/profiles.tab -o path/to/output_dir/ query.fasta(s)
+
+ input/output:
+ -r|--reference	path to reference ORF nucleotide fasta [required]
+ -o|--output	output directory [required]
+ -p|--profiles	profiles reference file for clustering [required]
+
+ options:
+ -i|--perID	percentage ID of blast HSP [default: 90%]
+ -l|--perLen	percentage length of blast HSP to query length [default: 90%]
+ -g|--gap	distance in bp of gap to split orf clusters [default: 5000; HAS NO EFFECT, see docs/KNOWN_ISSUES.md]
+ -f|--force	re-run every step even if outputs already exist
+ -c|--cluster	re-run clustering and profile matching, re-using existing BLAST results
+
+ novel class detection:
+ --novel		flag candidate novel LOS classes
+ --orfMap	ORF id to profile column map [default: orf_map.tab beside this script, if present]
+
+ review options:
+ --minCoverage	profile coverage below which a call is UNDETERMINED [default: 0.5]
+ --lowIdFlag	flag loci whose waaC identity is below this value [default: 90]
+ --mixedMinGenes	outside-locus outer-core genes needed to flag POTENTIAL_MIXED_STRAIN [default: 3]
+ --bookendID	identity for bookend genes [default: 80]
+
+ -V|--version	print the version and exit
+
+ -h|--help		usage information
+
+=cut
+
+# switch off buffering
+$|++;
+
+# command line options
+my $help = 0;
+
+my $ref = "";
+my $output_dir = '';
+my $profiles = '';
+
+my $per_len_thresh = 90;
+my $per_id_thresh = 90;
+my $bookend_id = 80;
+my $gap_distance = 5000;
+
+my $force = 0;
+my $cluster = 0;
+
+my $do_novel     = 0;
+my $orf_map      = '';
+my $min_cov      = 0.5;   # a call supported by less than this fraction of its profile's genes is UNDETERMINED
+my $low_id_flag  = 90;    # flag a locus whose waaC (orf1) is less identical than this (non-jejuni or divergent)
+my $mixed_min    = 3;     # >= this many outer-core genes outside the bookended locus -> POTENTIAL_MIXED_STRAIN
+my $VERSION      = '0.6.0-core';
+my $show_version = 0;
+my $run_t0 = Time::HiRes::time();   # 0.5.4: wall-clock timing, written to timing.tsv and run_info.txt
+my (%module_seconds, %sample_seconds, %sample_bytes, @timing_samples);
+my $cur_sample = '';               # sample being processed; '' outside the per-sample loop
+my @timing_modules = qw(blast_filter cluster_orfs profiler);
+my %helper_column = (blast_dedup_filter => 'blast_filter',
+                     cluster_ORFs => 'cluster_orfs',
+                     match_clusters_to_profiles => 'profiler');
+my $helper_failures = 0;   # helper steps that failed; makes the exit status non-zero so job arrays and pipelines notice
+
+# keep the command line for run_info.txt (GetOptions consumes @ARGV)
+my @orig_argv = @ARGV;
+
+GetOptions(
+
+	'help|?' 	=> \$help,
+	'version|V'	=> \$show_version,
+
+	'reference|r=s'	=> \$ref,
+	'output|o=s'	=> \$output_dir,
+
+	# NOTE: LOStyper_90 bound -p to perID while its own SYNOPSIS documented
+	# -p|--profiles and -i|--perID, so -p never selected a profiles file.
+	# The documented interface is used here.
+	'profiles|p=s'	=> \$profiles,
+
+	'perID|i=i'	=> \$per_id_thresh,
+	'bookendID=i'	=> \$bookend_id,
+	'perLen|l=i'	=> \$per_len_thresh,
+	'gap|g=i'	=> \$gap_distance,
+
+	'force|f'	=> \$force,
+	'cluster|c'	=> \$cluster,
+
+	'novel'		=> \$do_novel,
+	'orfMap=s'	=> \$orf_map,
+	'minCoverage=f'	=> \$min_cov,
+	'lowIdFlag=f'	=> \$low_id_flag,
+	'mixedMinGenes=i'	=> \$mixed_min,
+
+) or pod2usage(1);
+pod2usage(1) if $help;
+if ($show_version){ print "LOStyper v$VERSION\n"; exit 0; }
+
+# list of expected suffixes
+my @suffixes = (".fasta", ".fna", ".fas", ".fa", ".fas");
+
+# get current script path
+my ($volume, $directories, $script_name) = File::Spec->splitpath($0);
+my $script_path = File::Spec->catpath($volume, $directories);
+$script_path = "." if $script_path eq '';
+
+# check for mandatory input arguments
+pod2usage( {-message => q{reference file path is a required argument}, -exitval => 1, -verbose => 1 } ) if $ref eq '';
+pod2usage( {-message => q{output is a required argument}, -exitval => 1, -verbose => 1 } ) if $output_dir eq '';
+pod2usage( {-message => q{profiles is a required argument}, -exitval => 1, -verbose => 1 } ) if $profiles eq '';
+
+die " - ERROR: reference file (-r) not found.\n" unless -f "$ref";
+die " - ERROR: profiles file (-p) not found.\n" unless -f "$profiles";
+print " - LOStyper v$VERSION\n";
+
+# which profiler to call
+my $profiler = "match_clusters_to_profiles";
+die " - ERROR: $script_path/$profiler not found\n" unless -f "$script_path/$profiler";
+
+# get remaining args
+my @files = @ARGV;
+
+# Check each file for extension
+my @filt_files = ();
+my @valid_extensions = (".fa", ".fas", ".fasta", ".fna");
+foreach my $file (@files) {
+
+    unless (-e $file) {
+        die " - ERROR: File '$file' does not exist.\n";
+    }
+
+    my $has_valid_extension = 0;
+    foreach my $ext (@valid_extensions) {
+        if ($file =~ /\Q$ext\E$/i) {
+            $has_valid_extension = 1;
+            push(@filt_files, $file);
+            last;
+        }
+    }
+    unless ($has_valid_extension) {
+        print " - WARNING: File '$file' does not have a valid extension (allowed: " . join(", ", @valid_extensions) . ").\n";
+    }
+
+}
+
+if (!@filt_files) {
+    die " - ERROR: No input files provided. Usage: $0 [options] file1 [file2 ...]\n";
+}
+
+# make output dir
+unless ( -e $output_dir ){
+	mkdir("$output_dir") or die " - ERROR: failed to make output directory: $output_dir\n";
+}
+
+# Input tables may have been saved by Excel or a Windows editor with CRLF or CR line endings, or a UTF-8 byte-order
+# mark; any of these silently corrupts the output. Normalised copies are written to <output>/inputs_used/ and THOSE
+# are used, so the directory also records the exact tables behind the results.
+my $inputs_dir = "$output_dir/inputs_used";
+mkdir($inputs_dir) unless -d $inputs_dir;
+$orf_map = "$script_path/orf_map.tab" if ($orf_map eq '' && -f "$script_path/orf_map.tab");
+my %input_md5 = ('reference' => file_md5($ref));
+for my $slot ([\$profiles, 'profiles'], [\$orf_map, 'orf_map']){
+	my ($pref, $label) = @$slot;
+	next if $$pref eq '';
+	die " - ERROR: $label file not found: $$pref\n" unless -f $$pref;
+	$input_md5{$label} = file_md5($$pref);
+	$$pref = normalised_copy($$pref, $inputs_dir);
+}
+write_run_info("$output_dir/run_info.txt", \@orig_argv, \%input_md5);
+
+# process all files sequentially
+my @agg_list = ();
+my @sample_list = ();
+my %extra_cols;        # per-sample functional summary
+my %novel_global;      # novel candidates merged across the run
+
+# Summary column names. These MUST be set before the sample loop: summarise_sample()
+# is called inside the loop and uses them to initialise every field to 'NA'. (They used
+# to be assigned after the loop, so the per-sample summary started empty, the fields of
+# any module that was switched off came out undefined, and the final join warned
+# "Use of uninitialized value in join or string".)
+my @review_headers = qw(n_outer_genes profile_coverage bookend_genes_found waaC_identity bookend_mean_identity
+                       call_status class_call locus_flags novel_candidate_id novel_closest_profile
+                       novel_extra_orfs novel_missing_orfs novel_confidence);
+my @new_headers = qw(novel_flag);
+
+for my $i (@filt_files){
+
+	# get sample name
+	my($filename, $dirs, $suffix) = fileparse($i, @suffixes);
+
+	# 0.5.4: start the sample clock
+	my $t_sample0 = Time::HiRes::time();
+	$cur_sample = $filename;
+	push @timing_samples, $filename unless exists $sample_bytes{$filename};
+	$sample_bytes{$filename} = (-s $i) || 0;
+
+	# feedback
+	print "\n\n - processing $filename\n";
+
+	# make sample directory
+	my $sample_outputs = "$output_dir/$filename";
+	mkdir("$sample_outputs");
+
+	# blast and filter hits
+	if ( !(-e "$sample_outputs/filtered_blast.txt") || ($force == 1) ){
+
+		print "\n MODULE: BLAST/Filter\n";
+
+		run_helper('blast_dedup_filter', '-r', $ref, '-o', $sample_outputs, '-i', $i,
+			'--perid', $per_id_thresh, '--perlen', $per_len_thresh, '--bookendID', $bookend_id);
+
+	}else{
+		print " - $sample_outputs/filtered_blast.txt already exists - skip BLAST step\n";
+	}
+
+	# cluster ORFs on contigs
+	if ( !(-e "$sample_outputs/cluster_info.txt") || ($force == 1) || ($cluster == 1) ){
+
+		print "\n MODULE: Cluster ORFs\n";
+
+		run_helper('cluster_ORFs', '-o', $sample_outputs, '-i', "$sample_outputs/filtered_blast.txt", '-g', $gap_distance);
+
+	}else{
+		print " - $sample_outputs/cluster_info.txt already exists - skip clustering LOS ORFs\n";
+	}
+
+	# profile clusters
+	print " - profiling clusters\n";
+	if ( !(-e "$sample_outputs/cluster_profiles.txt") || ($force == 1) || ($cluster == 1)){
+
+		print "\n MODULE: Profile Clusters\n";
+
+		my @pcmd = ('-o', "$sample_outputs/", '-i', "$sample_outputs/cluster_info.txt", '-p', $profiles);
+		push @pcmd, '--novel', '--sample', $filename if $do_novel;
+		push @pcmd, '--orfMap', $orf_map if $orf_map ne '';
+		run_helper($profiler, @pcmd);
+
+	}else{
+		print " - $sample_outputs/cluster_profiles.txt already exists - skip profiling clusters\n";
+	}
+
+	# gather the functional summary for this sample
+	$extra_cols{$filename} = summarise_sample($sample_outputs, $do_novel);
+
+	# merge novel candidates
+	if ($do_novel && -f "$sample_outputs/novel_classes.tab"){
+		merge_novel("$sample_outputs/novel_classes.tab", \%novel_global, $filename);
+	}
+
+	push(@agg_list, "$sample_outputs/aggregate_profile.txt");
+	push(@sample_list, $filename);
+
+	# 0.5.4: stop the sample clock
+	$sample_seconds{$filename} = Time::HiRes::time() - $t_sample0;
+	$cur_sample = '';
+	printf " - %s: %.2f s\n", $filename, $sample_seconds{$filename};
+
+}
+
+# summarise aggregated results
+my $t_summary0 = Time::HiRes::time();
+print "\n\n MODULE: Summarise set\n - summarising LOS profiles\n";
+
+# --- link each genome to its run-level novel candidate -----------------------------------------
+# Candidate ids are assigned here, before LOS_summary.tab is written, so every genome can carry the id
+# of the candidate it belongs to. Ties in n are broken on the signature so ids are reproducible.
+my @nsigs = sort { $novel_global{$b}{'n'} <=> $novel_global{$a}{'n'} || $a cmp $b } keys %novel_global;
+my %novel_of_sample;
+my $nn = 0;
+for my $s (@nsigs){
+	++$nn;
+	my @f  = @{ $novel_global{$s}{'fields'} };
+	my $ni = defined $novel_global{$s}{'nidx'} ? $novel_global{$s}{'nidx'} : (scalar(@f) - 10);
+	my %info = (
+		id         => "novel-$nn",
+		closest    => (defined $f[$ni+2] ? $f[$ni+2] : 'NA'),
+		confidence => (defined $f[$ni+5] ? $f[$ni+5] : 'NA'),
+		extra      => (defined $f[$ni+8] ? $f[$ni+8] : 'NA'),
+		missing    => (defined $f[$ni+9] ? $f[$ni+9] : 'NA'),
+	);
+	for my $smp (keys %{ $novel_global{$s}{'samples'} }){
+		$novel_of_sample{$smp} = \%info unless exists $novel_of_sample{$smp};
+	}
+	$novel_global{$s}{'id'} = "novel-$nn";
+}
+
+open SUM, ">$output_dir/LOS_summary.tab" or die "Cannot open $output_dir/LOS_summary.tab: $!";
+
+my $first_file = 1;
+my %review_count;
+
+foreach my $i (0..(scalar(@sample_list)-1) ) {
+
+	my $sample = $sample_list[$i];
+	my $path = $agg_list[$i];
+
+	open AGG, "<$path" or warn "Cannot open $path: $!" and next;
+
+	my $first_line = <AGG>;
+	my $second_line = <AGG>;
+	# the profiler's own header, kept clean (the output header below is extended in place for the first genome)
+	my $agg_header = defined $first_line ? $first_line : '';
+	chomp $agg_header;
+
+	if ($first_file) {
+		if (defined $first_line){
+			chomp $first_line;
+			$first_line .= "\t" . join("\t", @new_headers) if $do_novel;
+			$first_line .= "\t" . join("\t", @review_headers);
+			print SUM "$first_line\n";
+		}
+		$first_file = 0;
+	}
+
+	if (defined $second_line){
+		chomp $second_line;
+		my @fields = split(/\t/, $second_line, -1);
+		$fields[0] = $sample;
+		# a genome with no outer-core genes gets a short placeholder row from the profiler; pad it to the
+		# full header width so that every column after it stays aligned
+		my @agg_hdr = split(/\t/, $agg_header, -1);
+		my $width = scalar(@agg_hdr);
+		push @fields, 'NA' while scalar(@fields) < $width;
+		my $new_line = join("\t", @fields);
+		if ($do_novel){
+			my $e = $extra_cols{$sample};
+			$new_line .= "\t" . join("\t", map { (defined $e && defined $e->{$_}) ? $e->{$_} : 'NA' } @new_headers);
+		}
+		# per-genome call review: coverage, bookend identity, call status, flags, novel candidate link
+		my $rv = review_sample(\@agg_hdr, \@fields, "$output_dir/$sample", $novel_of_sample{$sample}, $min_cov, $low_id_flag, $mixed_min);
+		$new_line .= "\t" . join("\t", map { defined $rv->{$_} ? $rv->{$_} : 'NA' } @review_headers);
+		$review_count{ $rv->{'call_status'} }++;
+		print SUM "$new_line\n";
+	}
+	close AGG;
+
+}
+close SUM;
+print " - summarised ", scalar(@sample_list), " samples\n";
+print " - call status: ", join(", ", map { "$_=$review_count{$_}" } sort keys %review_count), "\n" if %review_count;
+
+# write merged novel candidates for the whole run
+if ($do_novel){
+
+	open NOV, ">$output_dir/novel_classes_run.tab" or die $!;
+	if (@nsigs){
+		print NOV $novel_global{$nsigs[0]}{'header'}, "\n";
+		for my $s (@nsigs){
+			my @f = @{ $novel_global{$s}{'fields'} };
+			$f[0] = $novel_global{$s}{'id'};
+			# replace the per-sample count with the run-level count
+			my $ni = defined $novel_global{$s}{'nidx'} ? $novel_global{$s}{'nidx'} : (scalar(@f) - 10);
+			$f[$ni] = $novel_global{$s}{'n'} if $ni >= 1 && $ni < scalar(@f);
+			print NOV join("\t", @f), "\t", join(",", sort keys %{$novel_global{$s}{'samples'}}), "\n";
+		}
+		print " - ", scalar(@nsigs), " distinct novel class candidate(s) across the run\n";
+		print " - written to $output_dir/novel_classes_run.tab (proposals for curation)\n";
+	}else{
+		print " - no novel LOS class candidates detected across the run\n";
+	}
+	close NOV;
+}
+
+# 0.5.4: timing report (a separate file, so every other output is unchanged from 0.5.3)
+my $summary_seconds = Time::HiRes::time() - $t_summary0;
+my $run_seconds     = Time::HiRes::time() - $run_t0;
+write_timing("$output_dir/timing.tsv");
+if (open(my $ri, '>>', "$output_dir/run_info.txt")){
+	print $ri "finished\t", scalar(localtime), "\n";
+	printf $ri "elapsed_seconds\t%.3f\n", $run_seconds;
+	printf $ri "summary_step_seconds\t%.3f\n", $summary_seconds;
+	close $ri;
+}
+printf " - timing: %d sample(s), %.2f s in total; per-sample times in %s/timing.tsv\n", scalar(@timing_samples), $run_seconds, $output_dir;
+
+# feedback
+print "\n COMPLETE\n\n";
+
+print " - WARNING: $helper_failures helper step(s) failed; see the messages above (exit status 1)\n" if $helper_failures;
+exit($helper_failures ? 1 : 0);
+
+# - Subroutines - #
+
+# Build the per-sample functional summary appended to LOS_summary.tab.
+sub summarise_sample {
+
+	my ($dir, $novel) = @_;
+
+	my %e = map { $_ => 'NA' } @new_headers;
+
+	if ($novel && -f "$dir/novel_classes.tab"){
+		my $rows = 0;
+		open my $IN, '<', "$dir/novel_classes.tab" or return \%e;
+		my $l = 0;
+		while (<$IN>){ ++$l; ++$rows if $l > 1 && /\S/; }
+		close $IN;
+		$e{'novel_flag'} = $rows ? "NOVEL_CANDIDATE($rows)" : 'no';
+	}
+
+	return \%e;
+}
+
+# Merge a sample's novel candidates into the run-level store, keyed on the
+# binary ORF-content vector so a recurring pattern is proposed once.
+sub merge_novel {
+
+	my ($file, $store, $sample) = @_;
+
+	open my $IN, '<', $file or return;
+	my $header = <$IN>;
+	return unless defined $header;
+	chomp $header;
+
+	# The ORF-presence vector is every column between the candidate name and 'n_samples'.
+	# Locate it by header name rather than counting back from the end of the line, so a
+	# change in the number of provenance columns cannot silently put sample-specific
+	# text into the merge key (which would stop identical candidates from merging).
+	my @h = split(/\t/, $header, -1);
+	my ($nidx) = grep { $h[$_] eq 'n_samples' } 0 .. $#h;
+
+	while (<$IN>){
+		chomp;
+		next unless /\S/;
+		my @f = split(/\t/, $_, -1);	# -1 keeps trailing empty fields
+		my $vend = defined $nidx ? $nidx - 1 : ($#f - 10);
+		my $sig = join(",", @f[1 .. $vend]);
+		if (exists $store->{$sig}){
+			$store->{$sig}{'n'}++;
+		}else{
+			$store->{$sig} = { n => 1, fields => [@f], header => "$header\tsamples", nidx => $nidx };
+		}
+		$store->{$sig}{'samples'}{$sample} = 1;
+	}
+	close $IN;
+
+	return;
+}
+
+# Per-genome call review. Adds, to each LOS_summary row, how well the assigned profile is supported:
+#   n_outer_genes       genes other than the four bookends (waaC/waaM/waaV/waaF) and the capsule genes
+#   profile_coverage    fraction of the assigned profile's genes that are present in the genome
+#   bookend_genes_found how many of orf1/2/12/13 were detected
+#   waaC_identity       best BLAST identity of waaC (orf1); ~82% in C. coli, >=94% in typical C. jejuni, but a
+#                       divergent C. jejuni allele can also be low, so it is a prompt to check, not a species call
+#   call_status         MATCH | MATCH_EXTRA_GENES | PARTIAL | UNDETERMINED
+#   class_call          the class, or UNDETERMINED when the call is not supported (the nearest profile stays in
+#                       assigned_group/assigned_profile and in locus_flags)
+sub review_sample {
+
+	my ($hdr, $f, $dir, $novel, $min_cov, $low_id, $mixed_min) = @_;
+
+	my %ix;
+	@ix{@$hdr} = (0 .. $#$hdr);
+	my $get = sub { my $k = shift; return (defined $ix{$k} && defined $f->[$ix{$k}] && $f->[$ix{$k}] ne '') ? $f->[$ix{$k}] : 'NA'; };
+
+	my %rv;
+
+	my @orfs = grep { /^\d+$/ } map { my $x = $_; $x =~ s/[<>\-]+//g; $x } split(/;/, $get->('cluster_orfs'));
+	my %excl = map { $_ => 1 } (1, 2, 12, 13, 42, 43, 44, 45);
+	my %have = map { $_ => 1 } @orfs;
+	my @outer = grep { !$excl{$_} } @orfs;
+	my @be_found = grep { $have{$_} } (1, 2, 12, 13);
+	my @be_missing = map { "orf$_" } grep { !$have{$_} } (1, 2, 12, 13);
+
+	$rv{'n_outer_genes'} = scalar(@outer);
+	$rv{'bookend_genes_found'} = scalar(@be_found) . "/4";
+
+	my $n_prof = $get->('#ORFs_in_profile');
+	my $n_pres = $get->('#ORFs_present_in_profile_in_sample');
+	my $cov = ($n_prof ne 'NA' && $n_pres ne 'NA' && $n_prof > 0) ? $n_pres / $n_prof : undef;
+	$rv{'profile_coverage'} = defined $cov ? sprintf("%.3f", $cov) : 'NA';
+
+	# bookend identities from the filtered BLAST table (best hit per bookend gene)
+	my %best;
+	my %copies;
+	my $fb_path = "$dir/filtered_blast.txt";
+	$fb_path = "$dir/" . (split(m{/}, $dir))[-1] . "/filtered_blast.txt" unless -f $fb_path;
+	if (-f $fb_path && open my $FB, '<', $fb_path){
+		my $hd = <$FB>;
+		while (<$FB>){
+			chomp;
+			my @b = split(/\t/);
+			next unless defined $b[0] && $b[0] =~ /^orf(1|2|12|13)(?::|$)/;
+			my $g = $1;
+			$best{$g} = $b[2] if !defined $best{$g} || $b[2] > $best{$g};
+			# copies of a bookend gene on different contigs (hits covering >= 80% of the gene)
+			$copies{$g}{ $b[1] } = 1 if (defined $b[12] && $b[12] > 0 && $b[3] >= 0.8 * $b[12]);
+		}
+		close $FB;
+	}
+	if (%best){
+		# the BLAST table is the reliable record of which bookend genes were found (the ORF list of a
+		# placeholder row is empty)
+		@be_found   = grep { defined $best{$_} } (1, 2, 12, 13);
+		@be_missing = map { "orf$_" } grep { !defined $best{$_} } (1, 2, 12, 13);
+		$rv{'bookend_genes_found'} = scalar(@be_found) . "/4";
+	}
+	$rv{'waaC_identity'} = defined $best{1} ? sprintf("%.1f", $best{1}) : 'NA';
+	if (%best){
+		my $sum = 0; $sum += $_ for values %best;
+		$rv{'bookend_mean_identity'} = sprintf("%.1f", $sum / scalar(keys %best));
+	}else{
+		$rv{'bookend_mean_identity'} = 'NA';
+	}
+
+	my $missing = $get->('present_in_profile_absent_in_sample');
+	my $extra   = $get->('ORFs_in_sample_not_in_profile');
+	my @mi = ($missing ne 'NA') ? split(/;/, $missing) : ();
+	my @ex = ($extra   ne 'NA') ? split(/;/, $extra)   : ();
+	my $nearest = $get->('assigned_group') . '-' . $get->('assigned_profile');
+
+	my @flags;
+	my $status;
+	if (!@outer){
+		$status = 'UNDETERMINED';
+		push @flags, 'NO_OUTER_CORE_GENES';
+	}elsif (defined $cov && $cov < $min_cov){
+		$status = 'UNDETERMINED';
+		push @flags, sprintf("LOW_PROFILE_COVERAGE(%.2f)", $cov);
+	}elsif (@mi){
+		$status = 'PARTIAL';
+	}elsif (@ex){
+		$status = 'MATCH_EXTRA_GENES';
+	}else{
+		$status = 'MATCH';
+	}
+	push @flags, "NEAREST_PROFILE=$nearest" if ($status eq 'UNDETERMINED' && $nearest ne 'NA-NA');
+
+	if (@mi && $status ne 'UNDETERMINED'){
+		my @show = @mi > 8 ? (@mi[0 .. 7], '...') : @mi;
+		push @flags, 'MISSING_GENES(' . scalar(@mi) . ':' . join(',', @show) . ')';
+	}
+	if (@ex){
+		my @show = @ex > 8 ? (@ex[0 .. 7], '...') : @ex;
+		push @flags, 'EXTRA_GENES(' . scalar(@ex) . ':' . join(',', @show) . ')';
+	}
+	my $bs = $get->('bookend_status');
+	push @flags, "BOOKENDS_$bs" if ($bs ne 'complete' && $bs ne 'single_end_complete' && $bs ne 'NA');
+	push @flags, 'BOOKEND_GENES_NOT_FOUND(' . join(',', @be_missing) . ')' if @be_missing;
+	my $nc = $get->('LOS_contig/contig_count');
+	push @flags, "LOCUS_ON_${nc}_CONTIGS" if ($nc ne 'NA' && $nc =~ /^\d+$/ && $nc > 1);
+	push @flags, "LOW_WAAC_IDENTITY($rv{'waaC_identity'};non-jejuni_or_divergent_locus)"
+		if ($rv{'waaC_identity'} ne 'NA' && $rv{'waaC_identity'} < $low_id);
+	# --- genes found outside the bookended locus: second locus / mixed strain / duplicate ---
+	my $basis      = $get->('locus_basis');
+	my $unplaced   = $get->('unplaced_orfs');
+	my $un_closest = $get->('unplaced_closest_profile');
+	my $un_contigs = $get->('unplaced_contigs');
+	my $loc_contig = $get->('locus_contig');
+	my @un = ($unplaced ne 'NA') ? split(/;/, $unplaced) : ();
+	my @dup_be = map { "orf$_" } grep { scalar(keys %{ $copies{$_} || {} }) > 1 } (1, 2, 12, 13);
+	my $cov_of = sub { my $n = shift; return ($n =~ /_cov_([0-9.]+)/i) ? $1 : undef; };
+	my $cov_txt = '';
+	if ($loc_contig ne 'NA' && $un_contigs ne 'NA'){
+		my $cp = $cov_of->($loc_contig);
+		my @cu = grep { defined } map { $cov_of->($_) } split(/;/, $un_contigs);
+		if (defined $cp && @cu){
+			my ($mn) = sort { $a <=> $b } @cu;
+			$cov_txt = sprintf("|contig_coverage_locus=%.1f|unplaced=%.1f|ratio=%.2f", $cp, $mn, ($cp > 0 ? $mn / $cp : 0));
+		}else{
+			$cov_txt = '|contig_coverage_not_in_headers';
+		}
+	}
+	if ($basis eq 'bookended_complete_cluster' && scalar(@un) >= $mixed_min){
+		my $dup_txt = @dup_be ? '|bookend_copies_duplicated=' . join(',', @dup_be) : '';
+		my $on_txt = join(',', split(/;/, $un_contigs));
+		push @flags, "POTENTIAL_MIXED_STRAIN(locus_called_from_bookended_cluster=$nearest|other_gene_set=" . scalar(@un) . ' genes:' . join(',', @un) . "|resembles=$un_closest|on=$on_txt$dup_txt$cov_txt)";
+	}elsif ($basis eq 'bookended_complete_cluster' && @un){
+		push @flags, 'UNPLACED_LOS_GENES(' . scalar(@un) . ':' . join(',', @un) . '|on=' . join(',', split(/;/, $un_contigs)) . ')';
+	}elsif ($basis eq 'multiple_complete_clusters'){
+		push @flags, 'POTENTIAL_MIXED_STRAIN(more_than_one_bookend-complete_locus)';
+	}
+	if (@dup_be && !(scalar(@un) >= $mixed_min && $basis eq 'bookended_complete_cluster')){
+		push @flags, 'BOOKEND_GENE_ON_MULTIPLE_CONTIGS(' . join(',', @dup_be) . ')';
+	}
+
+	if (defined $novel){
+		push @flags, "NOVEL_CANDIDATE($novel->{id})";
+		$rv{'novel_candidate_id'}      = $novel->{id};
+		$rv{'novel_closest_profile'}   = $novel->{closest};
+		$rv{'novel_extra_orfs'}        = $novel->{extra};
+		$rv{'novel_missing_orfs'}      = $novel->{missing};
+		$rv{'novel_confidence'}        = $novel->{confidence};
+	}else{
+		$rv{$_} = 'NA' for qw(novel_candidate_id novel_closest_profile novel_extra_orfs novel_missing_orfs novel_confidence);
+	}
+
+	$rv{'call_status'} = $status;
+	$rv{'class_call'}  = ($status eq 'UNDETERMINED') ? 'UNDETERMINED' : $nearest;
+	$rv{'locus_flags'} = @flags ? join(';', @flags) : 'none';
+
+	return \%rv;
+}
+
+
+# ------------------------------------------------------------------------------------------------------------
+# Portability helpers (0.5.3)
+# ------------------------------------------------------------------------------------------------------------
+
+# Run one of the helper scripts with the perl that is running this one. No shell is involved, so paths with
+# spaces are safe, the helper does not need the execute bit (zip files, Windows checkouts and no-exec mounts lose
+# it), and the same call works on Windows.
+sub run_helper {
+	my ($script, @args) = @_;
+	my $t0 = Time::HiRes::time();
+	my $rc = system($^X, "$script_path/$script", @args);
+	$module_seconds{$cur_sample}{ $helper_column{$script} || $script } += Time::HiRes::time() - $t0 if length $cur_sample;
+	if ($rc == -1){ print " - Failed to execute $script: $!\n"; }
+	elsif ($rc != 0){ printf " - WARNING: %s exited with status %d\n", $script, $rc >> 8; }
+	++$helper_failures if $rc != 0;
+	return $rc;
+}
+
+sub slurp_bytes {
+	my ($path) = @_;
+	open(my $fh, '<:raw', $path) or die " - ERROR: cannot read $path: $!\n";
+	local $/; my $c = <$fh>; close $fh;
+	return defined $c ? $c : '';
+}
+
+sub file_md5 { return md5_hex(slurp_bytes($_[0])); }
+
+# Copy a text table into $dir with a UTF-8 byte-order mark removed and CRLF / CR line endings turned into LF.
+sub normalised_copy {
+	my ($path, $dir) = @_;
+	my $c = slurp_bytes($path);
+	$c =~ s/^\xEF\xBB\xBF//;
+	$c =~ s/\r\n?/\n/g;
+	$c .= "\n" if (length($c) && substr($c, -1) ne "\n");
+	my ($v, $d, $name) = File::Spec->splitpath($path);
+	my $out = "$dir/$name";
+	open(my $fh, '>:raw', $out) or die " - ERROR: cannot write $out: $!\n";
+	print $fh $c; close $fh;
+	return $out;
+}
+
+sub write_run_info {
+	my ($file, $argv, $md5) = @_;
+	open(my $fh, '>', $file) or die " - ERROR: cannot write $file: $!\n";
+	print $fh "LOStyper_version\t$VERSION\n";
+	print $fh "perl_version\t$^V\n";
+	print $fh "started\t", scalar(localtime), "\n";
+	print $fh "command\t", join(' ', $0, @$argv), "\n";
+	print $fh "md5_$_\t$md5->{$_}\n" for sort keys %$md5;
+	print $fh "note\tthe profiles and orf_map actually used are the normalised copies in inputs_used/\n";
+	close $fh;
+}
+
+# timing.tsv (0.5.4): one row per sample, wall-clock seconds. A module that was not run for a sample (not
+# requested, or its output already existed and --force was not given) is NA, not 0. other_seconds is the
+# rest of the sample's time (reading the genome, building the per-sample summary).
+sub write_timing {
+	my ($file) = @_;
+	open(my $fh, '>', $file) or do { print " - WARNING: cannot write $file: $!\n"; return; };
+	print $fh join("\t", 'sample', 'input_bytes', 'total_seconds', (map { $_ . '_seconds' } @timing_modules), 'other_seconds'), "\n";
+	for my $smp (@timing_samples){
+		my $total = $sample_seconds{$smp};
+		my ($sum, @cells) = (0);
+		for my $m (@timing_modules){
+			if (defined $module_seconds{$smp}{$m}){ $sum += $module_seconds{$smp}{$m}; push @cells, sprintf('%.3f', $module_seconds{$smp}{$m}); }
+			else { push @cells, 'NA'; }
+		}
+		# a helper not in the table (cannot happen unless one is renamed) is counted in other_seconds
+		print $fh join("\t", $smp, $sample_bytes{$smp}, (defined $total ? sprintf('%.3f', $total) : 'NA'), @cells,
+			(defined $total ? sprintf('%.3f', $total - $sum) : 'NA')), "\n";
+	}
+	close $fh;
+}
