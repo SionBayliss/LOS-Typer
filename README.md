@@ -138,8 +138,6 @@ The columns of `LOS_summary.tab` that matter most:
 | `locus_flags` | missing or extra genes, contig count, `LOW_WAAC_IDENTITY`, `UNPLACED_LOS_GENES`, `POTENTIAL_MIXED_STRAIN`, `NOVEL_CANDIDATE(...)` |
 | `locus_basis`, `unplaced_orfs`, `locus_contig` | how the locus was chosen when genes lie in several clusters |
 
-Every column is described in [`docs/OUTPUT_COLUMNS.md`](docs/OUTPUT_COLUMNS.md).
-
 `POTENTIAL_MIXED_STRAIN` and `LOW_WAAC_IDENTITY` are prompts to look, not findings. The first does not mean the culture is mixed; the second is a reason to check the species, not a species call.
 
 Output is byte-identical between repeated runs, so results can be diffed across versions.
@@ -213,7 +211,6 @@ These are GenBank locus records rather than whole genomes, so they are truncated
 `reference_sequences/reference_orfs_v1.fasta` holds 115 reference ORFs and `profiles_v1.tab` holds 39 class profiles (rows named `group-class`, columns are ORF numbers, 1/0 for presence). The two are a matched pair and must be used together. Every run records their MD5 in `run_info.txt`, so any result can be traced to the reference data behind it.
 
 * [`docs/PROFILE_TABLE.md`](docs/PROFILE_TABLE.md) — conventions and the list of profiles
-* [`docs/PROFILE_CHANGES_301_to_312.md`](docs/PROFILE_CHANGES_301_to_312.md), [`docs/PROFILE_CHANGES_312_to_313.md`](docs/PROFILE_CHANGES_312_to_313.md) — what changed and why
 
 To add a class, add a row to the profile table and its ORFs to the reference FASTA. The program never edits the profile table itself; with `--novel` it writes candidate rows to `novel_classes_run.tab` for you to curate.
 
@@ -231,18 +228,4 @@ PASS  published_loci_50_50  29/29 as expected
 
 Offline, Python standard library only. Every profile is rebuilt from its reference ORFs and must be typed as itself; 29 published loci must be called as designated at both thresholds; and the suite covers determinism, mixed strains, line endings, paths with spaces and concurrent runs. See [`tests/README.md`](tests/README.md).
 
-## Caveats
-
-* `--gap` currently has no effect, so a locus is built from every LOS-type gene on a contig. Genes far from the locus can be reported as extra. See [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md).
-* A genome in which no LOS gene passes the filter gets no row in `LOS_summary.tab`.
-* Several profiles need review (4-L, 1-M, 3-Q, 1-R, 4-G); at 90/90 divergent alleles of *orf16* are missed.
-* A class call describes the genomic potential of the locus. LOStyper does not determine species and does not predict Guillain-Barré syndrome.
-
-## Etymology
-
-**LOS** — lipooligosaccharide, the outer-membrane glycolipid whose biosynthesis locus this types. The sialylated outer-core structures made by some LOS classes mimic human gangliosides, which is why the class of a *C. jejuni* isolate is of interest.
-
-## Issues
-
-Please report problems to the [issue tracker](https://github.com/<owner>/LOStyper/issues), including the `run_info.txt` from the run.
 
