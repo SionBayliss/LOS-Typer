@@ -1,0 +1,45 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+type: software
+title: "LOStyper: gene-level, contig-aware typing of the Campylobacter jejuni lipooligosaccharide locus with reporting of gene functional state and candidate novel classes"
+abstract: >-
+  LOStyper detects the individual genes of the Campylobacter jejuni lipooligosaccharide (LOS)
+  biosynthesis locus in genome assemblies, orders them along contigs, determines whether the
+  locus is complete, and assigns the class profile that best matches the gene content. It
+  reports how well each call is supported and flags candidate novel and mosaic classes.
+  Craig T. Parker and Sion C. Bayliss contributed equally to this work.
+authors:
+  # Craig T. Parker and Sion C. Bayliss contributed equally to this work.
+  # (The Citation File Format 1.2.0 schema has no per-author field for equal
+  # contribution, so the statement is carried in the abstract above.)
+  - family-names: Parker
+    given-names: Craig T.
+    affiliation: "School of Animal and Comparative Biomedical Sciences, University of Arizona, Tucson, Arizona, United States of America"
+    # orcid: "https://orcid.org/0000-0002-7719-8882"
+  - family-names: Bayliss
+    given-names: Sion C.
+    affiliation: "Bristol Veterinary School, University of Bristol, Langford, Bristol, United Kingdom"
+  - family-names: Schiaffino
+    given-names: Francesca
+    affiliation: "Faculty of Veterinary Medicine, Universidad Peruana Cayetano Heredia, San Martin de Porres, Lima, Peru"
+  - family-names: Pascoe
+    given-names: Ben
+    affiliation: "Ineos Oxford Institute for Antimicrobial Research, Department of Biology, University of Oxford, Oxford, United Kingdom"
+  - family-names: Kosek
+    given-names: Margaret N.
+    affiliation: "Division of Infectious Diseases and International Health, School of Medicine, University of Virginia, Charlottesville, Virginia, United States of America"
+  - family-names: Cooper
+    given-names: Kerry K.
+    affiliation: "School of Animal and Comparative Biomedical Sciences, University of Arizona, Tucson, Arizona, United States of America"
+license: MIT
+keywords:
+  - Campylobacter jejuni
+  - lipooligosaccharide
+  - LOS locus
+  - genotyping
+  - bacterial genomics
+# --- Fill in before release ---
+# version: "4.0"
+# date-released: "2026-12-11"
+# repository-code: "https://github.com/ORG/LOStyper"
+# doi: "10.5281/zenodo.XXXXXXX"
